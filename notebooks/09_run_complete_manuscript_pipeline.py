@@ -39,8 +39,7 @@ REPO_ROOT_DEFAULT = Path(
     "/Workspace/Users/ad0038@pennmedicine.upenn.edu/CLSA/CLSA_retina"
 )
 EPIGENETICS_ROOT_DEFAULT = Path(
-    "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/derived/"
-    "clsa_retinal_aging/Age_Glaucoma/16_algorithm_fairness/08_epigenetics"
+    "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26"
 )
 
 
@@ -65,6 +64,12 @@ repo_root = Path(widget("repo_root", str(REPO_ROOT_DEFAULT), "Repository root"))
 epigenetics_root = Path(
     widget("epigenetics_root", str(EPIGENETICS_ROOT_DEFAULT), "Epigenetics output root")
 )
+if epigenetics_root != EPIGENETICS_ROOT_DEFAULT:
+    raise ValueError(
+        "All manuscript outputs for this revision must be written under "
+        f"{EPIGENETICS_ROOT_DEFAULT}. Set the epigenetics_root widget to that exact path; "
+        f"received {epigenetics_root}."
+    )
 run_main_analysis = as_bool(widget("run_main_analysis", "true", "Run main analysis"))
 run_symmetric_calibration = as_bool(
     widget("run_symmetric_calibration", "true", "Run symmetric calibration")

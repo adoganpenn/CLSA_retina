@@ -20,13 +20,7 @@ from sklearn.decomposition import PCA
 
 # ------------------------------- CONFIG ---------------------------------
 DATASET_ROOT = Path("/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset")
-DERIVED_ROOT = DATASET_ROOT / "derived" / "clsa_retinal_aging"
-OUTPUT_ROOT = (
-    DERIVED_ROOT
-    / "Age_Glaucoma"
-    / "16_algorithm_fairness"
-    / "08_epigenetics"
-)
+OUTPUT_ROOT = DATASET_ROOT / "revisions_11_24_26"
 
 # This is written by cell 29 of the existing epigenetics notebook.
 DF_PATH = OUTPUT_ROOT / "01_private" / "patient_three_clock_phenotypes_private.parquet"

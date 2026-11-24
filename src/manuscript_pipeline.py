@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import tempfile
 from typing import Iterable, Sequence
 import zipfile
 
@@ -293,18 +296,65 @@ def build_governed_bundle(
         unique_entries.append(entry)
 
     rows = []
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path, archive_path, category in unique_entries:
-            archive.write(path, archive_path)
-            rows.append(
-                {
-                    "category": category,
-                    "archive_path": archive_path,
-                    "source_path": str(path),
-                    "bytes": int(path.stat().st_size),
-                    "sha256": sha256_file(path),
-                }
+    driver_temp_root = Path("/local_disk0/tmp")
+    local_temp_parent = driver_temp_root if driver_temp_root.is_dir() else None
+    with tempfile.TemporaryDirectory(
+        prefix="clsa_manuscript_bundle_",
+        dir=local_temp_parent,
+    ) as temporary_directory:
+        local_bundle = Path(temporary_directory) / destination.name
+        with zipfile.ZipFile(
+            local_bundle,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+        ) as archive:
+            for path, archive_path, category in unique_entries:
+                archive.write(path, archive_path)
+                rows.append(
+                    {
+                        "category": category,
+                        "archive_path": archive_path,
+                        "source_path": str(path),
+                        "bytes": int(path.stat().st_size),
+                        "sha256": sha256_file(path),
+                    }
+                )
+
+        with zipfile.ZipFile(local_bundle, "r") as archive:
+            corrupt_member = archive.testzip()
+            if corrupt_member is not None:
+                raise OSError(f"Local bundle validation failed at {corrupt_member}")
+
+        staged_destination = destination.with_name(destination.name + ".partial")
+        try:
+            shutil.copyfile(local_bundle, staged_destination)
+            if staged_destination.stat().st_size != local_bundle.stat().st_size:
+                raise OSError(
+                    "Bundle copy size mismatch: "
+                    f"local={local_bundle.stat().st_size}, "
+                    f"volume={staged_destination.stat().st_size}"
+                )
+            try:
+                os.replace(staged_destination, destination)
+            except OSError:
+                # Some Unity Catalog FUSE configurations permit sequential
+                # copies but not atomic replacement. The archive is already
+                # closed and validated locally, so this fallback avoids the
+                # seek-on-volume behavior that causes Errno 5 in ZipFile.
+                shutil.copyfile(local_bundle, destination)
+        finally:
+            if staged_destination.exists():
+                staged_destination.unlink()
+
+        if destination.stat().st_size != local_bundle.stat().st_size:
+            raise OSError(
+                "Final bundle size mismatch: "
+                f"local={local_bundle.stat().st_size}, "
+                f"volume={destination.stat().st_size}"
             )
+        if sha256_file(destination) != sha256_file(local_bundle):
+            raise OSError("Final bundle checksum does not match the local archive")
     return pd.DataFrame(rows)
 
 

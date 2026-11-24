@@ -16,8 +16,12 @@ Start with:
   main and eleven supplemental figures in publication and screen-preview
   formats; displays every figure inline; writes figure/statistics catalogs and
   provenance manifests; and creates an internal governed ZIP that excludes
-  private participant tables. Set `run_main_analysis=false` to audit and render
-  from completed persisted outputs without refitting models.
+  private participant tables. All manuscript-run outputs default to
+  `/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26`.
+  The ZIP is assembled and validated on Databricks driver-local storage before
+  being copied to the governed Volume to avoid FUSE `Errno 5` failures. Set
+  `run_main_analysis=false` to audit and render from completed persisted outputs
+  without refitting models.
 - [`notebooks/01_build_clsa_dataset.py`](notebooks/01_build_clsa_dataset.py)
   to inventory the exact release ZIPs, audit genetics readiness, generate the
   governed `DATASET_README.md`, and optionally assemble analysis tables.

@@ -37,8 +37,7 @@ REPO_ROOT_DEFAULT = Path(
     "/Workspace/Users/ad0038@pennmedicine.upenn.edu/CLSA/CLSA_retina"
 )
 EPIGENETICS_ROOT_DEFAULT = Path(
-    "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/derived/"
-    "clsa_retinal_aging/Age_Glaucoma/16_algorithm_fairness/08_epigenetics"
+    "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26"
 )
 INPUT_DEFAULT = (
     EPIGENETICS_ROOT_DEFAULT

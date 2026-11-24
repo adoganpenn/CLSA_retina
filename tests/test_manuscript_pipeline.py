@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 import zipfile
 
 REPO_ROOT = Path(__file__).parents[1]
@@ -21,6 +22,7 @@ from manuscript_pipeline import (  # noqa: E402
     validate_figure_manifest,
     write_run_manifest,
 )
+import manuscript_pipeline as manuscript_pipeline_module  # noqa: E402
 
 
 def test_canonical_renderer_statistics_inventory_is_complete():
@@ -101,10 +103,36 @@ def test_governed_bundle_excludes_private_paths():
         )
         with zipfile.ZipFile(destination) as archive:
             names = archive.namelist()
+            assert archive.testzip() is None
         assert "figures/slide/figure_01.png" in names
         assert "statistics/main/metrics.csv" in names
         assert not any("private" in name.lower() for name in names)
+        assert destination.is_file()
+        assert not destination.with_name(destination.name + ".partial").exists()
         assert len(inventory) == 2
+
+
+def test_governed_bundle_falls_back_when_volume_replace_is_unsupported():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        figures = root / "figures"
+        figures.mkdir()
+        (figures / "figure.png").write_bytes(b"figure")
+        destination = root / "bundle.zip"
+        with patch.object(
+            manuscript_pipeline_module.os,
+            "replace",
+            side_effect=OSError(5, "Input/output error"),
+        ):
+            build_governed_bundle(
+                destination,
+                figure_root=figures,
+                statistics_roots=[],
+            )
+        with zipfile.ZipFile(destination) as archive:
+            assert archive.namelist() == ["figures/figure.png"]
+            assert archive.testzip() is None
+        assert not destination.with_name(destination.name + ".partial").exists()
 
 
 def test_run_manifest_records_configuration_and_stages():
@@ -147,6 +175,8 @@ def test_master_databricks_notebook_is_single_complete_entrypoint():
         "show_figures_inline",
         "show_statistics_previews",
         "Figure statistics and provenance",
+        "revisions_11_24_26",
+        "All manuscript outputs for this revision must be written under",
         '"stop_on_child_failure",\n        "false",',
         "checkpoint_stage_records",
         "pipeline_failure_diagnostic.md",
