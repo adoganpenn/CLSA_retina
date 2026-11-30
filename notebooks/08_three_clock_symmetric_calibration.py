@@ -26,7 +26,9 @@ from __future__ import annotations
 import importlib
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -422,7 +424,21 @@ pd.DataFrame(characteristic_rows).to_csv(
 
 colors = {"Retinal": "#2F5597", "Horvath": "#D97706", "Hannum": "#737B8C"}
 
+
+def save_calibration_figure(figure, name):
+    with tempfile.TemporaryDirectory(prefix="clsa-calibration-") as directory:
+        for suffix, dpi in (("png", 300), ("pdf", 600)):
+            path = Path(directory) / f"{name}.{suffix}"
+            figure.savefig(path, dpi=dpi, facecolor="white")
+            shutil.copyfile(path, figure_root / path.name)
+
+
 figure, axes = plt.subplots(2, 3, figsize=(13.5, 8.5), layout="constrained")
+all_predictions = analysis[[*raw_columns.values(), *calibrated_columns.values()]]
+minimum = min(analysis["chronological_age"].min(), all_predictions.min().min())
+maximum = max(analysis["chronological_age"].max(), all_predictions.max().max())
+limits = [float(minimum), float(maximum)]
+hexbins = []
 for row, (stage, columns) in enumerate(
     [
         ("Before symmetric calibration", raw_columns),
@@ -433,8 +449,8 @@ for row, (stage, columns) in enumerate(
         axis = axes[row, column_index]
         x = analysis["chronological_age"].to_numpy(float)
         y = analysis[prediction_column].to_numpy(float)
-        limits = [min(x.min(), y.min()), max(x.max(), y.max())]
-        axis.hexbin(x, y, gridsize=38, mincnt=1, cmap="viridis")
+        hexbins.append(axis.hexbin(x, y, extent=(*limits, *limits), gridsize=38,
+                                   mincnt=1, cmap="viridis", rasterized=True))
         axis.plot(limits, limits, linestyle="--", color="#555555", linewidth=1.2)
         metric = metrics.loc[
             metrics["stage"].eq(
@@ -459,11 +475,11 @@ for row, (stage, columns) in enumerate(
         axis.set_title(f"{clock}\n{stage}")
         axis.set_xlabel("Chronological age (years)")
         axis.set_ylabel("Estimated age (years)")
-figure.savefig(
-    figure_root / "figure_three_clock_symmetric_calibration_scatter.png",
-    dpi=300,
-    bbox_inches="tight",
-)
+max_density = max(float(plot.get_array().max()) for plot in hexbins)
+for plot in hexbins:
+    plot.set_clim(1, max_density)
+figure.colorbar(hexbins[-1], ax=axes, label="Participants per hexbin")
+save_calibration_figure(figure, "figure_three_clock_symmetric_calibration_scatter")
 plt.show()
 plt.close(figure)
 
@@ -517,32 +533,21 @@ axes[1].set_xlabel("Paired MAE difference (years; 95% CI)")
 axes[1].set_title("Paired clock comparisons")
 
 clock_order = list(calibrated_columns)
-width = 0.36
 x = np.arange(len(clock_order))
 axes[2].bar(
-    x - width / 2,
+    x,
     [calibrated_summary.loc[clock, "calibration_slope"] for clock in clock_order],
-    width,
-    label="Calibration slope",
+    0.48,
     color=[colors[clock] for clock in clock_order],
-)
-axes[2].bar(
-    x + width / 2,
-    [calibrated_summary.loc[clock, "mean_error"] for clock in clock_order],
-    width,
-    label="Mean error (years)",
-    color="#B8C2CC",
 )
 axes[2].axhline(0, color="#555555", linewidth=0.8)
 axes[2].axhline(1, color="#555555", linewidth=0.8, linestyle=":")
-axes[2].set_xticks(x, clock_order)
-axes[2].set_title("Residual calibration")
-axes[2].legend(frameon=False, fontsize=9)
-figure.savefig(
-    figure_root / "figure_three_clock_symmetric_calibration_summary.png",
-    dpi=300,
-    bbox_inches="tight",
+axes[2].set_xticks(
+    x, [f"{clock}\nBias {calibrated_summary.loc[clock, 'mean_error']:+.2f} y" for clock in clock_order]
 )
+axes[2].set_title("Residual calibration")
+axes[2].set_ylabel("Calibration slope")
+save_calibration_figure(figure, "figure_three_clock_symmetric_calibration_summary")
 plt.show()
 plt.close(figure)
 

@@ -2,8 +2,8 @@
 # MAGIC %md
 # MAGIC # Complete CLSA retinal-aging manuscript pipeline
 # MAGIC
-# MAGIC Run this single notebook to reproduce the analyses, persisted statistics, five main
-# MAGIC figures, eleven supplemental figures, publication exports, slide-size previews,
+# MAGIC Run this single notebook to reproduce the analyses, persisted statistics, main
+# MAGIC and supplemental figures, publication exports, slide-size previews,
 # MAGIC provenance manifests, and an internal governed results bundle for the retinal–DNA
 # MAGIC methylation aging manuscript.
 # MAGIC
@@ -18,7 +18,7 @@
 # MAGIC arXiv:2609.00065 (2026). https://doi.org/10.48550/arXiv.2609.00065
 
 # COMMAND ----------
-# MAGIC %pip install pypdf Pillow openpyxl
+# MAGIC %pip install pypdf Pillow openpyxl statsmodels
 
 # COMMAND ----------
 
@@ -28,6 +28,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import time
 import traceback
@@ -76,6 +77,9 @@ run_symmetric_calibration = as_bool(
 )
 run_pairwise_concordance = as_bool(
     widget("run_pairwise_concordance", "true", "Run pairwise concordance")
+)
+run_figure5_analysis = as_bool(
+    widget("run_figure5_analysis", "true", "Fit manuscript Figure 5 models")
 )
 render_canonical_figures = as_bool(
     widget("render_canonical_figures", "true", "Render all canonical figures")
@@ -129,6 +133,7 @@ configuration = {
     "run_main_analysis": run_main_analysis,
     "run_symmetric_calibration": run_symmetric_calibration,
     "run_pairwise_concordance": run_pairwise_concordance,
+    "run_figure5_analysis": run_figure5_analysis,
     "render_canonical_figures": render_canonical_figures,
     "show_figures_inline": show_figures_inline,
     "show_statistics_previews": show_statistics_previews,
@@ -301,11 +306,80 @@ if run_symmetric_calibration:
         },
     )
 
+def run_local_stage(stage, action):
+    started = pipeline.utc_now()
+    timer = time.perf_counter()
+    try:
+        action()
+    except Exception:
+        stage_records.append(pipeline.StageRecord(
+            stage, "failed", started, pipeline.utc_now(), time.perf_counter() - timer,
+            traceback.format_exc()[-5000:],
+        ))
+        checkpoint_stage_records()
+        raise
+    stage_records.append(pipeline.StageRecord(
+        stage, "completed", started, pipeline.utc_now(), time.perf_counter() - timer
+    ))
+    checkpoint_stage_records()
+
+
+def render_pairwise_concordance():
+    source = repo_root / "notebooks" / "06_retinal_epigenetic_2x2_figure_s2_source.py"
+    runpy.run_path(str(source))["main"](show_figures=False)
+
+
 if run_pairwise_concordance:
-    run_child_notebook(
-        "pairwise_acceleration_concordance",
-        "notebooks/06_retinal_epigenetic_2x2_figure_s2.ipynb",
+    run_local_stage("pairwise_acceleration_concordance", render_pairwise_concordance)
+
+concordance_manifest = statistics_root / "figure_S2_manifest.json"
+phenotype_parquet = epigenetics_root / "01_private" / "patient_three_clock_phenotypes_private.parquet"
+phenotype_sha256 = pipeline.sha256_file(phenotype_parquet)
+if not concordance_manifest.is_file() or (
+    json.loads(concordance_manifest.read_text(encoding="utf-8")).get("source_sha256")
+    != phenotype_sha256
+):
+    raise RuntimeError(
+        "Table S2 and Figure S3 require concordance results from the current phenotype parquet. "
+        "Set run_pairwise_concordance=true."
     )
+
+from manuscript_phenotypes import export_restricted_phenotypes  # noqa: E402
+
+run_local_stage("restricted_phenotype_tables", lambda: export_restricted_phenotypes(statistics_root))
+
+
+figure5_root = statistics_root / "manuscript_figure5"
+
+
+def build_figure5_statistics():
+    from manuscript_bidirectional import run_bidirectional_age_prediction
+    from manuscript_clinical import IndividualClockAnalysis
+
+    private_root = epigenetics_root / "01_private"
+    IndividualClockAnalysis(private_root, figure5_root).run()
+    run_bidirectional_age_prediction(private_root, figure5_root)
+
+
+if run_figure5_analysis:
+    run_local_stage("manuscript_figure5_analyses", build_figure5_statistics)
+else:
+    clinical_path = figure5_root / "analysis_manifest.json"
+    prediction_path = figure5_root / "bidirectional_prediction_manifest.json"
+    if not clinical_path.is_file() or not prediction_path.is_file():
+        raise FileNotFoundError("Figure 5 manifests are missing. Set run_figure5_analysis=true.")
+    clinical_manifest = json.loads(clinical_path.read_text(encoding="utf-8"))
+    prediction_manifest = json.loads(prediction_path.read_text(encoding="utf-8"))
+    clinical_hashes = {
+        Path(source["path"]).name: source["sha256"] for source in clinical_manifest["sources"]
+    }
+    visit_parquet = phenotype_parquet.with_name("participant_visit_covariates_private.parquet")
+    if (
+        prediction_manifest["source"]["sha256"] != phenotype_sha256
+        or clinical_hashes.get(phenotype_parquet.name) != phenotype_sha256
+        or clinical_hashes.get(visit_parquet.name) != pipeline.sha256_file(visit_parquet)
+    ):
+        raise ValueError("Figure 5 tables are from different inputs. Set run_figure5_analysis=true.")
 
 # COMMAND ----------
 # MAGIC %md
@@ -472,9 +546,31 @@ pipeline.write_run_manifest(
 )
 
 if build_results_bundle:
+    figure_files = [
+        (Path(value), str(Path(value).relative_to(figure_root)))
+        for paths in [*figure_validation.paths, *figure_catalog.output_paths]
+        for value in paths.split("|")
+        if value
+    ]
+    figure_files.extend(
+        (figure_root / name, name)
+        for name in (
+            "figure_manifest.json",
+            "contact_sheet.pdf",
+            "table_S2_pairwise_concordance.pdf",
+            "table_S2_pairwise_concordance.png",
+        )
+        if (figure_root / name).is_file()
+    )
+    figure_files.extend(
+        (path, f"symmetric_calibration/{path.name}")
+        for path in sorted((symmetric_root / "03_figures").glob("figure_three_clock_symmetric_calibration_*"))
+        if path.suffix in {".png", ".pdf"}
+    )
     bundle_inventory = pipeline.build_governed_bundle(
         bundle_path,
         figure_root=figure_root,
+        figure_files=figure_files,
         statistics_roots=[
             ("main", statistics_root),
             ("symmetric_calibration", symmetric_root / "02_statistics"),
@@ -539,8 +635,7 @@ if show_figures_inline:
                 ipython_display(preview)
 
     companion_previews = [
-        figure_root / "figure_S2.png",
-        figure_root / "figure_S2_pca_and_profile_counts.png",
+        figure_root / "table_S2_pairwise_concordance.png",
         symmetric_root / "03_figures" / "figure_three_clock_symmetric_calibration_scatter.png",
         symmetric_root / "03_figures" / "figure_three_clock_symmetric_calibration_summary.png",
     ]
@@ -550,8 +645,22 @@ if show_figures_inline:
     for path in existing_companions:
         ipython_display(Markdown(f"## {path.stem.replace('_', ' ')}"))
         ipython_display(Image(data=path.read_bytes(), width=1100))
+    for path in (
+        statistics_root / "table_S2_retinal_individual_clock_association.csv",
+        symmetric_root / "02_statistics" / "three_clock_calibration_metrics.csv",
+        symmetric_root / "02_statistics" / "three_clock_paired_performance_comparisons.csv",
+    ):
+        if path.is_file():
+            ipython_display(Markdown(f"## {path.stem.replace('_', ' ')}"))
+            ipython_display(pd.read_csv(path))
 
 print(run_report_path.read_text(encoding="utf-8"))
 print("Canonical contact sheet:", figure_root / "contact_sheet.pdf")
 print("Pipeline manifest:", manifest_path)
-print("Complete manuscript pipeline finished successfully.")
+failed_stages = [record.stage for record in stage_records if record.status == "failed"]
+if failed_stages:
+    raise RuntimeError(
+        "Available outputs were exported. Failed analysis stages: " + ", ".join(failed_stages)
+        + ". See pipeline_stage_log.csv before treating the outputs as a successful run."
+    )
+print("All requested analysis and export stages completed.")

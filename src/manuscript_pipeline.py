@@ -40,6 +40,7 @@ CANONICAL_FIGURE_IDS = (
     "S9",
     "S10",
     "S11",
+    "S12",
 )
 CANONICAL_PROFILES = ("publication", "slide")
 
@@ -250,6 +251,7 @@ def build_governed_bundle(
     figure_root: Path,
     statistics_roots: Sequence[tuple[str, Path]],
     extra_files: Sequence[Path] = (),
+    figure_files: Sequence[tuple[Path, str]] | None = None,
 ) -> pd.DataFrame:
     """Bundle figures and non-private statistics inside the governed volume.
 
@@ -264,10 +266,16 @@ def build_governed_bundle(
     entries: list[tuple[Path, str, str]] = []
 
     figure_root = Path(figure_root)
-    for path in sorted(value for value in figure_root.rglob("*") if value.is_file()):
+    if figure_files is None:
+        figure_files = [
+            (path, str(path.relative_to(figure_root)))
+            for path in sorted(figure_root.rglob("*"))
+            if path.is_file()
+        ]
+    for path, relative_path in figure_files:
         if any("private" in part.lower() for part in path.parts):
             continue
-        entries.append((path, f"figures/{path.relative_to(figure_root)}", "figure"))
+        entries.append((path, f"figures/{relative_path}", "figure"))
 
     for label, root in statistics_roots:
         root = Path(root)

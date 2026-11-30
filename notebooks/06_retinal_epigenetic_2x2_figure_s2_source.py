@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Supplemental Figure S2: pairwise acceleration concordance
+# MAGIC # Table S2 and Figure S3: acceleration concordance
 # MAGIC
 # MAGIC This standalone notebook rebuilds the published three-clock profile check
 # MAGIC and then draws granular 2 × 2 tables for retinal versus Horvath and retinal
@@ -9,7 +9,10 @@
 
 # COMMAND ----------
 from pathlib import Path
+import hashlib
 import json
+import shutil
+import tempfile
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -42,8 +45,8 @@ PROFILE_ORDER = [
     "Retina-only accelerated",
 ]
 
-FIGURE_PNG = FIGURE_ROOT / "figure_S2.png"
-FIGURE_PDF = FIGURE_ROOT / "figure_S2.pdf"
+FIGURE_PNG = FIGURE_ROOT / "table_S2_pairwise_concordance.png"
+FIGURE_PDF = FIGURE_ROOT / "table_S2_pairwise_concordance.pdf"
 CELL_TABLE_PATH = STATISTICS_ROOT / "table_S2_retinal_individual_clock_2x2_cells.csv"
 SUMMARY_TABLE_PATH = (
     STATISTICS_ROOT / "table_S2_retinal_individual_clock_association.csv"
@@ -52,8 +55,8 @@ PROFILE_CHECK_PATH = STATISTICS_ROOT / "table_S2_original_profile_check.csv"
 MANIFEST_PATH = STATISTICS_ROOT / "figure_S2_manifest.json"
 PCA_TABLE_PATH = STATISTICS_ROOT / "figure_S2_pca_loadings.csv"
 PROFILE_TABLE_PATH = STATISTICS_ROOT / "figure_S2_profile_counts.csv"
-PCA_PROFILE_PNG = FIGURE_ROOT / "figure_S2_pca_and_profile_counts.png"
-PCA_PROFILE_PDF = FIGURE_ROOT / "figure_S2_pca_and_profile_counts.pdf"
+PCA_PROFILE_PNG = FIGURE_ROOT / "figure_S3_pca_and_profile_counts.png"
+PCA_PROFILE_PDF = FIGURE_ROOT / "figure_S3_pca_and_profile_counts.pdf"
 # ------------------------------------------------------------------------
 
 
@@ -400,7 +403,7 @@ def draw_pca_profile_figure(
             label=clock,
         )
     axes[0].axhline(0, color="#8A8A8A", linestyle=":", linewidth=0.9)
-    axes[0].set_xticks(x, component_order, rotation=24, ha="right")
+    axes[0].set_xticks(x, ["Shared DNAm", "Retinal vs\nDNAm", "Horvath vs\nHannum"])
     axes[0].set_ylabel("PCA loading")
     axes[0].set_title("A   PCA loadings per model", loc="left", fontweight="bold")
     axes[0].legend(frameon=False, loc="upper right")
@@ -437,7 +440,14 @@ def draw_pca_profile_figure(
     return figure
 
 
-def main() -> None:
+def save_figure(figure: plt.Figure, path: Path, dpi: int) -> None:
+    with tempfile.TemporaryDirectory(prefix="clsa-concordance-") as temp:
+        local_path = Path(temp) / path.name
+        figure.savefig(local_path, dpi=dpi, facecolor="white")
+        shutil.copyfile(local_path, path)
+
+
+def main(*, show_figures: bool = True) -> None:
     if not DF_PATH.is_file():
         raise FileNotFoundError(
             f"Cross-modal phenotype file not found: {DF_PATH}. "
@@ -457,6 +467,8 @@ def main() -> None:
     for column in (COL_RET, COL_HOR, COL_HAN):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=required)
+    if len(frame) < 10:
+        raise ValueError("Concordance requires at least 10 complete three-clock records")
 
     if frame[COL_ID].duplicated().any():
         raise ValueError("The cross-modal cohort must contain one row per participant")
@@ -549,55 +561,55 @@ def main() -> None:
         "ps.fonttype": 42,
     }
     with plt.rc_context(style):
-        figure, axes = plt.subplots(1, 2, figsize=(11.5, 5.2), layout="constrained")
+        figure = plt.figure(figsize=(11.5, 5.8), layout="constrained")
+        grid = figure.add_gridspec(2, 2, height_ratios=[1, 0.10])
+        axes = [figure.add_subplot(grid[0, i]) for i in range(2)]
         for axis, (_, row), letter in zip(
             axes, summary_table.iterrows(), ("A", "B")
         ):
             draw_table_panel(axis, row, letter)
         figure.suptitle(
-            "Supplemental Figure S2. Pairwise acceleration classifications",
+            "Table S2. Pairwise acceleration classifications",
             fontsize=13,
             fontweight="bold",
         )
-        figure.text(
+        notes = figure.add_subplot(grid[1, :])
+        notes.set_axis_off()
+        notes.text(
             0.5,
-            0.005,
+            0.5,
             (
                 "Accelerated = at or above the clock-specific empirical 80th percentile "
-                f"in the same {len(frame):,} participants. ‘Not accelerated’ includes the "
-                "remaining 80%. Percentages inside cells are cohort and row percentages."
+                f"in the same {len(frame):,} participants.\n"
+                "Cell percentages are based on the full cohort and on the row total."
             ),
             ha="center",
-            va="bottom",
+            va="center",
             fontsize=7.4,
             wrap=True,
         )
-        figure.savefig(FIGURE_PNG, dpi=600, bbox_inches="tight", pad_inches=0.08)
-        figure.savefig(FIGURE_PDF, bbox_inches="tight", pad_inches=0.08)
-        plt.show()
+        save_figure(figure, FIGURE_PNG, 300)
+        save_figure(figure, FIGURE_PDF, 600)
+        if show_figures:
+            plt.show()
         plt.close(figure)
 
         pca_profile_figure = draw_pca_profile_figure(
             pca_loadings,
             profile_counts,
         )
-        pca_profile_figure.savefig(
-            PCA_PROFILE_PNG,
-            dpi=600,
-            bbox_inches="tight",
-            pad_inches=0.08,
-        )
-        pca_profile_figure.savefig(
-            PCA_PROFILE_PDF,
-            bbox_inches="tight",
-            pad_inches=0.08,
-        )
-        plt.show()
+        save_figure(pca_profile_figure, PCA_PROFILE_PNG, 300)
+        save_figure(pca_profile_figure, PCA_PROFILE_PDF, 600)
+        if show_figures:
+            plt.show()
         plt.close(pca_profile_figure)
 
+    with DF_PATH.open("rb") as stream:
+        source_sha256 = hashlib.sha256(stream.read()).hexdigest()
     manifest = {
-        "figure": "Supplemental Figure S2",
+        "figure": "Figure S3 and Table S2",
         "source_path": str(DF_PATH),
+        "source_sha256": source_sha256,
         "n": int(len(frame)),
         "extreme_quantile": EXTREME_QUANTILE,
         "threshold_rule": "clock-specific empirical 80th percentile",

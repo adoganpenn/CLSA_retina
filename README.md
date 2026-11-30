@@ -11,17 +11,20 @@ Start with:
 - [`notebooks/09_run_complete_manuscript_pipeline.py`](notebooks/09_run_complete_manuscript_pipeline.py)
   as the single Databricks entrypoint for the retinal–DNA methylation aging
   manuscript. It runs the main epigenetics analysis, symmetric three-clock
-  calibration, and granular pairwise concordance analysis; audits all 34
-  persisted statistics inputs named by the canonical renderer; rebuilds five
-  main and eleven supplemental figures in publication and screen-preview
-  formats; displays every figure inline; writes figure/statistics catalogs and
+  calibration, granular pairwise concordance, restricted phenotype reporting,
+  and the clinical and scalar-age analyses for Figure 5. It audits the
+  persisted statistics inputs and exports the main and supplemental figures in
+  publication and screen-preview formats. It displays figures inline, writes catalogs and
   provenance manifests; and creates an internal governed ZIP that excludes
   private participant tables. All manuscript-run outputs default to
   `/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26`.
   The ZIP is assembled and validated on Databricks driver-local storage before
   being copied to the governed Volume to avoid FUSE `Errno 5` failures. Set
   `run_main_analysis=false` to audit and render from completed persisted outputs
-  without refitting models.
+  without refitting the retinal age model. Set `run_figure5_analysis=false`
+  only when the matching Figure 5 tables have already been generated. See
+  [manuscript revision notes](docs/manuscript_revision_2026-11-30.md) for
+  source tables, manuscript wording and figure numbers.
 - [`notebooks/01_build_clsa_dataset.py`](notebooks/01_build_clsa_dataset.py)
   to inventory the exact release ZIPs, audit genetics readiness, generate the
   governed `DATASET_README.md`, and optionally assemble analysis tables.

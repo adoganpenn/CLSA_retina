@@ -24,7 +24,13 @@ def test_all_code_cells_parse():
     notebook, _ = _source()
     for cell in notebook["cells"]:
         if cell.get("cell_type") == "code":
-            ast.parse("".join(cell.get("source", [])))
+            code = "".join(cell.get("source", []))
+            ast.parse(
+                "\n".join(
+                    line for line in code.splitlines()
+                    if not line.lstrip().startswith("%pip ")
+                )
+            )
 
 
 def test_reuses_complete_quality_passing_vector_rollup():

@@ -53,6 +53,16 @@ class FigureVolumeExportTests(unittest.TestCase):
         self.ax.set_xlabel("Age")
         self.addCleanup(plt.close, self.fig)
 
+    def test_export_rejects_clipped_and_overlapping_text(self):
+        self.ax.set_axis_off()
+        self.fig.set_layout_engine("none")
+        self.fig.text(0.98, 0.6, "clipped label")
+        self.fig.text(0.5, 0.7, "first label")
+        self.fig.text(0.5, 0.7, "second label")
+        self.fig.canvas.draw()
+        with self.assertRaisesRegex(AssertionError, r"clipped.*overlaps"):
+            renderer.assert_text_fits(self.fig)
+
     def test_lzw_tiff_600_dpi_on_forward_only_destination(self):
         destination = self.root / "volume/publication/figure_01.tif"
         path_open = Path.open

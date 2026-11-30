@@ -34,10 +34,14 @@ def test_canonical_renderer_statistics_inventory_is_complete():
     )
     requirements = discover_renderer_statistics(renderer)
     files = {requirement.file for requirement in requirements}
-    assert len(requirements) == 34
+    assert len(files) == len(requirements)
     assert "figure_01_cohort_flow.csv" in files
     assert "figure_02_three_age_points.parquet" in files
-    assert "questionnaire_phenome_scan_tests.csv" in files
+    assert "restricted_phenotypes/all_restricted_associations.csv" in files
+    assert "restricted_phenotypes/figure_S10_restricted_associations.csv" in files
+    assert "manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv" in files
+    assert "manuscript_figure5/03_statistics/separate_clock_associations.csv" in files
+    assert "figure_S2_profile_counts.csv" in files
     assert "longitudinal_quality_adjusted_stability.csv" in files
     assert all(requirement.producing_cell > 0 for requirement in requirements)
 
@@ -166,7 +170,9 @@ def test_master_databricks_notebook_is_single_complete_entrypoint():
     for required in (
         "epigenetics.ipynb",
         "08_three_clock_symmetric_calibration.py",
-        "06_retinal_epigenetic_2x2_figure_s2.ipynb",
+        "06_retinal_epigenetic_2x2_figure_s2_source.py",
+        "export_restricted_phenotypes",
+        "run_bidirectional_age_prediction",
         "discover_renderer_statistics",
         "render_all",
         "validate_figure_manifest",
