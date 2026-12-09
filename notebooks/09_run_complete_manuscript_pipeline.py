@@ -8,7 +8,8 @@
 # MAGIC methylation aging manuscript.
 # MAGIC
 # MAGIC The main epigenetics notebook remains the source of statistical estimates. This runner
-# MAGIC also launches the symmetric three-clock calibration comparison and the granular
+# MAGIC also launches the symmetric three-clock calibration and matched BMI sensitivity analyses,
+# MAGIC runs the granular
 # MAGIC retinal-by-individual-clock concordance analysis, audits every statistics file named by
 # MAGIC the canonical renderer, rebuilds all figures, and displays all canonical figures inline.
 # MAGIC
@@ -81,6 +82,9 @@ run_pairwise_concordance = as_bool(
 run_figure5_analysis = as_bool(
     widget("run_figure5_analysis", "true", "Fit manuscript Figure 5 models")
 )
+run_bmi_sensitivity = as_bool(
+    widget("run_bmi_sensitivity", "true", "Fit matched BMI sensitivity models")
+)
 render_canonical_figures = as_bool(
     widget("render_canonical_figures", "true", "Render all canonical figures")
 )
@@ -134,6 +138,7 @@ configuration = {
     "run_symmetric_calibration": run_symmetric_calibration,
     "run_pairwise_concordance": run_pairwise_concordance,
     "run_figure5_analysis": run_figure5_analysis,
+    "run_bmi_sensitivity": run_bmi_sensitivity,
     "render_canonical_figures": render_canonical_figures,
     "show_figures_inline": show_figures_inline,
     "show_statistics_previews": show_statistics_previews,
@@ -357,7 +362,7 @@ def build_figure5_statistics():
     from manuscript_clinical import IndividualClockAnalysis
 
     private_root = epigenetics_root / "01_private"
-    IndividualClockAnalysis(private_root, figure5_root).run()
+    IndividualClockAnalysis(private_root, figure5_root, include_bmi=False).run()
     run_bidirectional_age_prediction(private_root, figure5_root)
 
 
@@ -380,6 +385,43 @@ else:
         or clinical_hashes.get(visit_parquet.name) != pipeline.sha256_file(visit_parquet)
     ):
         raise ValueError("Figure 5 tables are from different inputs. Set run_figure5_analysis=true.")
+
+def build_bmi_sensitivity_statistics():
+    notebook = repo_root / "notebooks" / "10_check_figure5_bmi.py"
+    if run_bmi_sensitivity:
+        bmi_run = runpy.run_path(str(notebook))["main"](repo_root, epigenetics_root)
+    else:
+        bmi_root = statistics_root / "manuscript_figure5_bmi_sensitivity"
+        completed = sorted(bmi_root.glob("*/bmi_sensitivity_manifest.json"))
+        if not completed:
+            raise FileNotFoundError("No completed BMI models. Set run_bmi_sensitivity=true.")
+        bmi_run = completed[-1].parent
+    pipeline.export_bmi_sensitivity_summary(bmi_run, statistics_root, figure5_root)
+
+
+run_local_stage("manuscript_bmi_sensitivity", build_bmi_sensitivity_statistics)
+
+calibration_manifest_path = (
+    symmetric_root / "02_statistics" / "three_clock_calibration_manifest.json"
+)
+if not calibration_manifest_path.is_file():
+    raise FileNotFoundError("Figure 2 requires the calibration outputs. Set run_symmetric_calibration=true.")
+calibration_manifest = json.loads(calibration_manifest_path.read_text())
+calibration_input = Path(calibration_manifest["input_path"])
+if (
+    calibration_input.parent != epigenetics_root / "01_private"
+    or not calibration_input.is_file()
+    or calibration_manifest.get("input_sha256") != pipeline.sha256_file(calibration_input)
+    or not calibration_manifest["retinal_input_is_raw_oof"]
+    or not calibration_manifest["calibration_cross_fitted"]
+    or not calibration_manifest["shared_folds_across_clocks"]
+):
+    raise ValueError("Figure 2 requires current raw retinal and cross-fitted DNAm inputs. Rerun symmetric calibration.")
+if calibration_manifest.get("retinal_oof_sha256"):
+    oof_path = Path(calibration_manifest["retinal_oof_path"])
+    if pipeline.sha256_file(oof_path) != calibration_manifest["retinal_oof_sha256"]:
+        raise ValueError("Raw retinal out-of-fold inputs changed. Rerun symmetric calibration.")
+
 
 # COMMAND ----------
 # MAGIC %md
@@ -623,8 +665,6 @@ if show_figures_inline:
                 source_path = statistics_root / source_name
                 if source_path.suffix.lower() == ".csv":
                     preview = pd.read_csv(source_path, nrows=statistics_preview_rows)
-                elif source_path.suffix.lower() == ".parquet":
-                    preview = pd.read_parquet(source_path).head(statistics_preview_rows)
                 else:
                     continue
                 ipython_display(
@@ -647,6 +687,7 @@ if show_figures_inline:
         ipython_display(Image(data=path.read_bytes(), width=1100))
     for path in (
         statistics_root / "table_S2_retinal_individual_clock_association.csv",
+        statistics_root / "table_S4_bmi_sensitivity.csv",
         symmetric_root / "02_statistics" / "three_clock_calibration_metrics.csv",
         symmetric_root / "02_statistics" / "three_clock_paired_performance_comparisons.csv",
     ):

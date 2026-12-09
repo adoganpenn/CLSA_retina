@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -603,7 +604,16 @@ report_lines.extend(
 report_path = statistics_root / "three_clock_symmetric_calibration_results.md"
 report_path.write_text("\n".join(report_lines), encoding="utf-8")
 
+with input_path.open("rb") as stream:
+    input_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+retinal_oof_sha256 = None
+if raw_retinal_merge_status.startswith("merged_from:"):
+    with retinal_oof_path.open("rb") as stream:
+        retinal_oof_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+
 manifest = {
+    "input_sha256": input_sha256,
+    "retinal_oof_sha256": retinal_oof_sha256,
     "analysis": "symmetric_three_clock_crossfitted_calibration",
     "input_path": str(input_path),
     "retinal_oof_path": str(retinal_oof_path),

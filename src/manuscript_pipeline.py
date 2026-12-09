@@ -41,6 +41,7 @@ CANONICAL_FIGURE_IDS = (
     "S10",
     "S11",
     "S12",
+    "S13",
 )
 CANONICAL_PROFILES = ("publication", "slide")
 
@@ -229,6 +230,60 @@ def catalog_files(
                 }
             )
     return pd.DataFrame(rows)
+
+
+def export_bmi_sensitivity_summary(
+    run_root: Path, statistics_root: Path, figure5_root: Path,
+) -> pd.DataFrame:
+    """Publish the aggregate Table S4 and Figure S13 source from a completed BMI run."""
+    run_root = Path(run_root)
+    bmi_manifest = json.loads((run_root / "bmi_sensitivity_manifest.json").read_text())
+    if bmi_manifest["bmi_source_sha256"] != sha256_file(Path(bmi_manifest["bmi_source"])):
+        raise ValueError("Baseline BMI source changed. Set run_bmi_sensitivity=true.")
+
+    figure5 = json.loads((figure5_root / "analysis_manifest.json").read_text())
+    if {"bmi", "body_mass_index", "baseline_bmi"}.intersection(figure5["covariate_terms"]):
+        raise ValueError("The primary Figure 5 must omit BMI. Set run_figure5_analysis=true.")
+    expected_sources = {Path(row["path"]).name: row["sha256"] for row in figure5["sources"]}
+    specifications = ("full_without_bmi", "matched_without_bmi", "matched_with_bmi")
+    summaries = []
+    flows = {}
+    counts = {}
+    for specification in specifications:
+        model_root = run_root / specification
+        manifest = json.loads((model_root / "analysis_manifest.json").read_text())
+        source_hashes = {Path(row["path"]).name: row["sha256"] for row in manifest["sources"]}
+        bmi_model = "baseline_bmi" in manifest["covariate_terms"]
+        if source_hashes != expected_sources or bmi_model != (specification == "matched_with_bmi"):
+            raise ValueError(f"BMI inputs or covariates differ for {specification}. Rerun BMI sensitivity.")
+        stats = model_root / "03_statistics"
+        flow = pd.read_csv(stats / "cohort_flow.csv")
+        flows[specification] = flow
+        separate = pd.read_csv(stats / "separate_clock_associations.csv")
+        counts[specification] = (
+            separate.loc[separate.stage.isin(["burden", "burden_complete"]),
+                         ["stage", "metric", "n", "status"]]
+            .sort_values(["stage", "metric"]).reset_index(drop=True)
+        )
+        burden_n = (separate.loc[separate.stage.isin(["burden", "burden_complete"])]
+                    .groupby("stage")["n"].agg(["first", "nunique"]))
+        if set(burden_n.index) != {"burden", "burden_complete"} or not burden_n["nunique"].eq(1).all():
+            raise ValueError(f"BMI disease burden requires one common sample per stage in {specification}")
+        summary = pd.read_csv(stats / "high_level_summary.csv")
+        summary["specification"] = specification
+        summary["n"] = summary["stage"].map(burden_n["first"]).astype("Int64")
+        summary["source_run"] = run_root.name
+        summaries.append(summary)
+
+    pd.testing.assert_frame_equal(flows["matched_without_bmi"], flows["matched_with_bmi"])
+    pd.testing.assert_frame_equal(counts["matched_without_bmi"], counts["matched_with_bmi"])
+    result = pd.concat(summaries, ignore_index=True)
+    destination = statistics_root / "table_S4_bmi_sensitivity.csv"
+    with tempfile.TemporaryDirectory(prefix="clsa_bmi_summary_") as directory:
+        local = Path(directory) / destination.name
+        result.to_csv(local, index=False)
+        shutil.copyfile(local, destination)
+    return result
 
 
 def canonical_slide_previews(figure_root: Path) -> list[Path]:

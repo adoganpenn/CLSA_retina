@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 from textwrap import fill
 import warnings
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from itertools import combinations
@@ -215,7 +216,13 @@ def _read(outdir: Path, source: Source, required: Iterable[str] = ()) -> pd.Data
             f"Notebook cell {source.cell} must produce {source.file}."
         )
     if path.suffix.lower() == ".parquet":
-        frame = pd.read_parquet(path)
+        # Select only the plotted age columns from governed inputs.
+        if "01_private" in Path(source.file).parts:
+            if not required:
+                raise ValueError(f"Select explicit plot columns for {source.file}")
+            frame = pd.read_parquet(path, columns=list(required))
+        else:
+            frame = pd.read_parquet(path)
     elif path.suffix.lower() == ".csv":
         frame = pd.read_csv(path)
     else:
@@ -293,6 +300,13 @@ def _slide_title(ax: Axes, title: str, profile: Profile) -> None:
         ax.set_title(title, fontweight="bold", loc="left", x=0.04, pad=7)
 
 
+def _manuscript_heading(ax: Axes, title: str, profile: Profile, *, serif=False) -> None:
+    ax.set_title(
+        title, fontsize=profile.axis_font, fontweight="bold",
+        fontfamily="serif" if serif else "sans-serif", pad=7,
+    )
+
+
 def _safe_minus(value: object) -> str:
     return str(value).replace("-", MINUS)
 
@@ -321,23 +335,19 @@ def _q_label(value: float) -> str:
     return "q < 0.001" if float(value) < 0.001 else f"q = {fmt(value, 'q')}"
 
 
-def _annotation_box(ax: Axes, lines: Sequence[str], profile: Profile) -> None:
-    ax.text(
-        0.03,
-        0.97,
-        "\n".join(lines),
-        transform=ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=profile.annotation_font,
-        bbox={
-            "boxstyle": "round,pad=0.25",
-            "facecolor": WHITE,
-            "edgecolor": LIGHT_GRAY,
-            "alpha": 0.92,
-            "linewidth": profile.line_width,
-        },
+def _plot_header(ax: Axes, lines: Sequence[str], profile: Profile) -> None:
+    """Reserve space above the plot for statistics that would hide data."""
+    ax.set_title(
+        "\n".join(lines), loc="left", pad=5,
+        fontsize=profile.annotation_font, fontweight="normal",
     )
+
+
+def _add_colorbar(fig: Figure, mappable, *, ax, **kwargs):
+    colorbar = fig.colorbar(mappable, ax=ax, **kwargs)
+    parents = (ax,) if isinstance(ax, Axes) else tuple(ax)
+    colorbar.ax._clsa_colorbar_parents = parents
+    return colorbar
 
 
 def _equal_limits(
@@ -359,8 +369,7 @@ def _density_scatter(
     xlabel: str,
     ylabel: str,
     limits: tuple[float, float] | None = None,
-    annotation: Sequence[str] = (),
-    colorbar: bool = True,
+    *, shared_bins: bool = False, gridsize: int | None = None,
 ) -> mpl.collections.PolyCollection:
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -371,7 +380,8 @@ def _density_scatter(
     hb = ax.hexbin(
         x,
         y,
-        gridsize=42 if profile.name == "publication" else 36,
+        gridsize=gridsize or (42 if profile.name == "publication" else 36),
+        extent=(*limits, *limits) if shared_bins else None,
         mincnt=1,
         cmap="viridis",
         linewidths=0,
@@ -383,14 +393,6 @@ def _density_scatter(
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
-    if annotation:
-        _annotation_box(ax, annotation, profile)
-    if colorbar:
-        cbar = fig.colorbar(
-            hb, ax=ax, orientation="horizontal", fraction=0.055, pad=0.12
-        )
-        cbar.set_label("point density")
-        cbar.ax.tick_params(labelsize=profile.tick_font)
     return hb
 
 
@@ -466,9 +468,12 @@ def assert_text_legible(fig: Figure, profile: str) -> float:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         fig.canvas.draw()
-    missing = [str(item.message) for item in caught if "Glyph" in str(item.message)]
-    if missing:
-        raise AssertionError("Missing-glyph warning: " + "; ".join(missing[:6]))
+    failures = [
+        str(item.message) for item in caught
+        if "Glyph" in str(item.message) or "constrained_layout not applied" in str(item.message)
+    ]
+    if failures:
+        raise AssertionError("Figure layout warning: " + "; ".join(failures[:6]))
     renderer = fig.canvas.get_renderer()
     sizes: list[float] = []
     failures: list[str] = []
@@ -490,20 +495,36 @@ def assert_text_legible(fig: Figure, profile: str) -> float:
 
 
 def assert_axes_nonoverlap(fig: Figure) -> None:
-    """Allow touching axes; reject intersections over 1% of figure area."""
+    """Check the full plotting areas, including color scales."""
     fig.canvas.draw()
-    axes = [
-        ax for ax in fig.axes if ax.get_visible() and ax.get_label() != "<colorbar>"
-    ]
-    for i, first in enumerate(axes):
-        for second in axes[i + 1 :]:
-            a, b = first.get_position(), second.get_position()
-            dx = max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
-            dy = max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
-            if dx * dy > 0.01 + 1e-9:
-                raise AssertionError(
-                    f"Axes overlap by {100 * dx * dy:.2f}% of figure area: {first.get_label()} / {second.get_label()}"
-                )
+    axes = [ax for ax in fig.axes if ax.get_visible()]
+    tolerance = fig.dpi / 72  # One point allows for shared boundaries.
+    for first, second in combinations(axes, 2):
+        intentional_overlay = (getattr(first, "_clsa_overlay_parent", None) is second
+                               or getattr(second, "_clsa_overlay_parent", None) is first)
+        if intentional_overlay and np.allclose(first.bbox.bounds, second.bbox.bounds):
+            continue
+        overlap = Bbox.intersection(first.bbox, second.bbox)
+        if overlap is not None and min(overlap.width, overlap.height) > tolerance:
+            raise AssertionError(f"Axes overlap: {first.get_label()} / {second.get_label()}")
+
+
+@contextmanager
+def _standalone_panel(fig: Figure, axes: Sequence[Axes]):
+    """Keep a panel's color scales and exclude artists from neighboring panels."""
+    keep = set(axes)
+    for ax in fig.axes:
+        parents = getattr(ax, "_clsa_colorbar_parents", ())
+        if parents and keep.intersection(parents):
+            keep.add(ax)
+    hidden = [ax for ax in fig.axes if ax not in keep and ax.get_visible()]
+    for ax in hidden:
+        ax.set_visible(False)
+    try:
+        yield [ax for ax in fig.axes if ax in keep]
+    finally:
+        for ax in hidden:
+            ax.set_visible(True)
 
 
 def _group_bbox(fig: Figure, axes: Sequence[Axes], pad_in: float = 0.08):
@@ -604,36 +625,39 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     )
     if len(flow) != 5:
         raise ValueError(f"{flow_source.file} must contain exactly five cohort stages")
-    fig = _figure(profile, 122, 4.45)
-    if profile.name == "slide":
-        grid = fig.add_gridspec(2, 2, width_ratios=[0.38, 0.62])
-        ax_flow = fig.add_subplot(grid[:, 0])
-        ax_discovery = fig.add_subplot(grid[0, 1])
-        ax_validation = fig.add_subplot(grid[1, 1])
-    else:
-        grid = fig.add_gridspec(1, 2, width_ratios=[0.34, 0.66])
-        ax_flow = fig.add_subplot(grid[0, 0])
-        sub = grid[0, 1].subgridspec(1, 2)
-        ax_discovery = fig.add_subplot(sub[0, 0])
-        ax_validation = fig.add_subplot(sub[0, 1])
-    ax_flow.set_axis_off()
-    _panel_letter(ax_flow, "A", profile)
-    _slide_title(ax_flow, "Cohort construction", profile)
-    slide_flow_labels = {
-        "Quality-passing RETFound cohort": "Quality-passing cohort",
-        "Baseline retinal-age cohort": "Baseline retinal cohort",
-        "Complete three-clock subset": "Three-clock subset",
+    fig = _figure(profile, 97, 4.8)
+    grid = fig.add_gridspec(1, 2, width_ratios=[0.34, 0.66], wspace=0.06)
+    ax_flow = fig.add_subplot(grid[0, 0])
+    sub = grid[0, 1].subgridspec(4, 2, height_ratios=[0.13, 1, 0.045, 0.37])
+    heading = fig.add_subplot(sub[0, :])
+    ax_discovery = fig.add_subplot(sub[1, 0])
+    ax_validation = fig.add_subplot(sub[1, 1])
+    density_axis = fig.add_subplot(sub[2, :])
+    footer = fig.add_subplot(sub[3, :])
+    for ax, label, title in [
+        (ax_flow, "A", "Analytic Cohort Flow"),
+        (heading, "B", "Retinal Age Validation"),
+    ]:
+        ax.set_axis_off()
+        ax.text(0, 0.98, label, transform=ax.transAxes, va="top",
+                fontfamily="serif", fontsize=profile.panel_font, fontweight="bold")
+        ax.text(0.53, 0.98, title, transform=ax.transAxes, va="top", ha="center",
+                fontfamily="serif", fontsize=profile.axis_font, fontweight="bold")
+    footer.set_axis_off()
+    flow_labels = {
+        "Quality-passing RETFound cohort": "Quality-passing\nRETFound cohort",
+        "Baseline retinal-age cohort": "Baseline retinal-age\ncohort",
+        "Locked validation": "Locked\nvalidation",
+        "Complete three-clock subset": "Complete three-clock\nsubset",
     }
     boxes = [
         (
-            slide_flow_labels.get(str(row.label), str(row.label))
-            if profile.name == "slide"
-            else str(row.label),
+            flow_labels.get(str(row.label), str(row.label)),
             fmt(row.n, "n"),
         )
         for row in flow.itertuples()
     ]
-    y_positions = [0.86, 0.64, 0.39, 0.39, 0.13]
+    y_positions = [0.80, 0.59, 0.36, 0.36, 0.12]
     for idx, ((label, n), y) in enumerate(zip(boxes, y_positions)):
         x, width = (
             (0.08, 0.84)
@@ -646,8 +670,8 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
             0.12,
             boxstyle="round,pad=0.012",
             transform=ax_flow.transAxes,
-            facecolor=VERY_LIGHT_GRAY,
-            edgecolor=RETINAL,
+            facecolor="#FFF2D8" if idx == 4 else ("#EAF2FA" if idx < 2 else "#F3F6FA"),
+            edgecolor="#A8C0D7",
             linewidth=profile.line_width,
         )
         ax_flow.add_patch(patch)
@@ -661,30 +685,29 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
             fontsize=profile.annotation_font,
         )
     for x0, x1, y0, y1 in [
-        (0.5, 0.5, 0.84, 0.77),
-        (0.5, 0.25, 0.63, 0.52),
-        (0.5, 0.75, 0.63, 0.52),
-        (0.25, 0.50, 0.38, 0.26),
-        (0.75, 0.50, 0.38, 0.26),
+        (0.5, 0.5, 0.79, 0.72),
+
     ]:
         ax_flow.annotate(
             "",
             xy=(x1, y1),
             xytext=(x0, y0),
             xycoords="axes fraction",
-            arrowprops={
-                "arrowstyle": "->",
-                "lw": profile.line_width,
-                "color": REFERENCE,
-            },
+            arrowprops={"arrowstyle": "-", "lw": profile.line_width, "color": RETINAL},
         )
+    ax_flow.plot(
+        [0.25, 0.25, 0.75, 0.75], [0.49, 0.54, 0.54, 0.49],
+        transform=ax_flow.transAxes, color=RETINAL,
+    )
+    ax_flow.plot([0.5, 0.5], [0.54, 0.575], transform=ax_flow.transAxes, color=RETINAL)
+    ax_flow.plot([0.5, 0.5], [0.25, 0.345], transform=ax_flow.transAxes, color=EPIGENETIC)
     followup_only = int(flow.iloc[0].n - flow.iloc[1].n)
     ax_flow.text(
         0.5, 0.04, f"{followup_only:,} had follow-up only",
         transform=ax_flow.transAxes, ha="center", va="bottom", fontsize=profile.annotation_font,
     )
     phases = [
-        ("Discovery grouped OOF", ax_discovery, "Discovery grouped OOF"),
+        ("Discovery grouped OOF", ax_discovery, "Discovery (OOF)"),
         ("Locked validation", ax_validation, "Locked validation"),
     ]
     all_limits = _equal_limits(
@@ -701,6 +724,7 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     ]
     b_stats = {}
     density_artists = []
+    summary_lines = []
     for phase, ax, short in phases:
         subset = points.loc[points["analysis_phase"].eq(phase)].sort_values(
             ["chronological_age", "retinal_age_locked"], kind="stable"
@@ -711,25 +735,14 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
             metric_source,
             phase,
         )
-        if profile.name == "slide":
-            lines = [
-                f"$n$ = {fmt(row.n, 'n')}; MAE = {fmt(row.mae, 'mae')} y",
-                f"$R^2$ = {fmt(row.r2, 'r2')}; $r$ = {fmt(row.pearson_r, 'r')}",
-                f"slope = {fmt(row.calibration_slope, 'slope')}; CCC = {fmt(row.ccc, 'ccc')}",
-            ]
-            xlabel = "Chronological age"
-            ylabel = "Retinal age"
-        else:
-            lines = [
-                f"$n$ = {fmt(row.n, 'n')}",
-                f"MAE = {fmt(row.mae, 'mae')} y",
-                f"$R^2$ = {fmt(row.r2, 'r2')}",
-                f"$r$ = {fmt(row.pearson_r, 'r')}",
-                f"slope = {fmt(row.calibration_slope, 'slope')}",
-                f"CCC = {fmt(row.ccc, 'ccc')}",
-            ]
-            xlabel = "Chronological age (years)"
-            ylabel = "Calibrated retinal age (years)"
+        metrics_separator = "\n" if profile.name == "slide" else "  ·  "
+        summary_lines.append(
+            f"{short}: $n$ {fmt(row.n, 'n')}  ·  MAE {fmt(row.mae, 'mae')} y  ·  "
+            f"$R^2$ {fmt(row.r2, 'r2')}{metrics_separator}$r$ {fmt(row.pearson_r, 'r')}  ·  "
+            f"Slope {fmt(row.calibration_slope, 'slope')}  ·  CCC {fmt(row.ccc, 'ccc')}"
+        )
+        xlabel = "Chronological age (y)" if profile.name == "slide" else "Chronological age (years)"
+        ylabel = "Calibrated retinal age (years)" if ax is ax_discovery or profile.name == "publication" else ""
         density_artists.append(
             _density_scatter(
                 fig,
@@ -740,35 +753,32 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
                 xlabel,
                 ylabel,
                 all_limits,
-                lines,
-                colorbar=profile.name != "slide",
+                shared_bins=True,
             )
         )
-        slide_title = (
-            "Discovery OOF · shared axes"
-            if phase == "Discovery grouped OOF"
-            else "Locked validation"
-        )
-        _slide_title(ax, slide_title, profile)
+        _manuscript_heading(ax, short, profile)
         b_stats[phase] = {
             k: float(row[k])
             for k in ("n", "mae", "r2", "pearson_r", "calibration_slope", "ccc")
         }
-    _panel_letter(ax_discovery, "B", profile)
-    if profile.name == "slide":
-        density_colorbar = fig.colorbar(
-            density_artists[-1],
-            ax=[ax_discovery, ax_validation],
-            orientation="vertical",
-            fraction=0.035,
-            pad=0.03,
-        )
-        density_colorbar.set_label("point density")
+    high = max(float(artist.get_array().max()) for artist in density_artists)
+    for artist in density_artists:
+        artist.set_clim(1, high)
+    _add_colorbar(
+        fig, density_artists[-1], ax=[ax_discovery, ax_validation],
+        cax=density_axis, orientation="horizontal",
+        label="Participants per hexbin",
+    )
+    footer.text(
+        0, 0.63 if profile.name == "publication" else 0.91,
+        "\n".join(summary_lines), transform=footer.transAxes,
+        va="top", fontsize=profile.min_font + 0.5,
+    )
     records.append(
         _record(
             "B",
             [point_source, metric_source],
-            [ax_discovery, ax_validation],
+            [heading, ax_discovery, ax_validation, footer],
             n=len(points),
             comparisons=b_stats,
         )
@@ -777,136 +787,99 @@ def _build_01(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
 
 
 def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
-    point_source = Source("figure_02_three_age_points.parquet", 17)
-    metric_source = Source("three_age_agreement_metrics.csv", 17)
+    point_source = Source(
+        "../06_symmetric_calibration/01_private/three_clock_crossfitted_calibrated_predictions_private.parquet", 8
+    )
+    metric_source = Source(
+        "../06_symmetric_calibration/02_statistics/three_clock_calibration_metrics.csv", 8
+    )
     corr_source = Source("figure_02_acceleration_correlation_forest.csv", 21)
+    metrics = _read(outdir, metric_source, [
+        "stage", "clock", "prediction_column", "n", "mae", "predictive_r2", "calibration_slope",
+    ])
+    clocks = ("Retinal", "Horvath", "Hannum")
+    stages = (
+        ("As observed before symmetric calibration", "Before calibration"),
+        ("Symmetric participant-cross-fitted calibration", "Cross-fitted calibration"),
+    )
     points = _read(
-        outdir,
-        point_source,
-        [
-            "chronological_age",
-            "retinal_age_oof",
-            "epigenetic_dnam_age",
-            "epigenetic_hannum_age",
-        ],
+        outdir, point_source, ["chronological_age", *metrics["prediction_column"].unique()],
     )
-    metrics = _read(outdir, metric_source, ["analysis", "n", "pearson_r", "mean_error"])
-    corrs = _read(
-        outdir,
-        corr_source,
-        ["measure", "n", "pearson_r", "pearson_ci_low", "pearson_ci_high"],
-    )
+    if points.empty or not np.isfinite(points.to_numpy(dtype=float)).all():
+        raise ValueError("Figure 2 requires complete, finite predictions on the common cohort")
+    observed = points["chronological_age"].to_numpy(dtype=float)
+    centered = observed - observed.mean()
+    sst = float(centered @ centered)
+    if sst <= 0:
+        raise ValueError("Figure 2 requires variation in chronological age")
+
+    corrs = _read(outdir, corr_source, [
+        "measure", "n", "pearson_r", "pearson_ci_low", "pearson_ci_high",
+    ])
     if "fdr_q_global" not in corrs and "pearson_fdr_q" in corrs:
         corrs = corrs.rename(columns={"pearson_fdr_q": "fdr_q_global"})
     if "fdr_q_global" not in corrs:
-        raise ValueError(
-            f"{corr_source.file} lacks the global Pearson-correlation FDR column"
-        )
-    fig = _figure(profile, 184, 4.6)
-    outer = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.72])
-    sg = outer[:2, :].subgridspec(2, 3)
-    axes = np.asarray([[fig.add_subplot(sg[r, c]) for c in range(3)] for r in range(2)])
-    labels = [
-        ("Horvath DNAm age", "epigenetic_dnam_age"),
-        ("Hannum epigenetic age", "epigenetic_hannum_age"),
-    ]
-    col_pairs = [
-        ("chronological_age", "retinal_age_oof", "Chronological age", "Retinal age"),
-        ("chronological_age", None, "Chronological age", None),
-        ("retinal_age_oof", None, "Retinal age", None),
-    ]
-    a_stats = {}
-    density_artists = []
-    shared_limits = _equal_limits(
-        points["chronological_age"],
-        points["retinal_age_oof"],
-        points["epigenetic_dnam_age"],
-        points["epigenetic_hannum_age"],
+        raise ValueError(f"{corr_source.file} lacks the global Pearson-correlation FDR column")
+    if not corrs["n"].eq(len(points)).all():
+        raise ValueError("Figure 2 calibration and acceleration sources have different cohort sizes")
+
+    fig = _figure(profile, 185, 6.0)
+    outer = fig.add_gridspec(2, 1, height_ratios=[2.95, 1])
+    matrix = outer[0].subgridspec(
+        3, 4, height_ratios=[0.15, 1, 1], width_ratios=[1, 1, 1, 0.055],
     )
-    for r_idx, (clock, clock_col) in enumerate(labels):
-        for c_idx, (xcol, ycol, xlab, ylab) in enumerate(col_pairs):
-            ycol = clock_col if ycol is None else ycol
-            ylab = clock if ylab is None else ylab
-            subset = (
-                points[[xcol, ycol]].dropna().sort_values([xcol, ycol], kind="stable")
-            )
-            analysis = (
-                f"Retinal age versus chronological age: {clock} subset"
-                if c_idx == 0
-                else f"{clock} versus chronological age"
-                if c_idx == 1
-                else f"Retinal age versus {clock}"
-            )
-            row = _row(
-                metrics, metrics["analysis"].eq(analysis), metric_source, analysis
-            )
-            limits = shared_limits
-            if profile.name == "slide":
-                plot_xlabel = ""
-                plot_ylabel = ""
-                annotation = [
-                    f"$r$ = {fmt(row.pearson_r, 'r')}",
-                    f"mean Δ = {fmt(row.mean_error, 'years')} y",
-                ]
-            else:
-                plot_xlabel = xlab + " (years)"
-                plot_ylabel = ylab + " (years)"
-                annotation = [
-                    f"$r$ = {fmt(row.pearson_r, 'r')}",
-                    f"mean difference = {fmt(row.mean_error, 'years')} y",
-                ]
+    heading = fig.add_subplot(matrix[0, :])
+    heading.set_axis_off()
+    heading.text(0.01, 0.5, "A", transform=heading.transAxes, va="center",
+                 fontfamily="serif", fontsize=profile.panel_font, fontweight="bold")
+    heading.text(
+        0.5, 0.5, "Chronological Age Before and After Calibration", ha="center", va="center",
+        transform=heading.transAxes, fontfamily="serif", fontsize=profile.axis_font,
+        fontweight="bold",
+    )
+    # Reuse the age range and hexbin resolution of the calibration notebook.
+    limits = (float(points.min().min()), float(points.max().max()))
+    density_axis = fig.add_subplot(matrix[1:, 3])
+    axes = []
+    density_artists = []
+    a_stats = []
+    for row_idx, (stage, heading_text) in enumerate(stages):
+        for col_idx, clock in enumerate(clocks):
+            ax = fig.add_subplot(matrix[row_idx + 1, col_idx])
+            row = _row(metrics, metrics.stage.eq(stage) & metrics.clock.eq(clock),
+                       metric_source, f"{stage}: {clock}")
+            estimated = points[row.prediction_column].to_numpy(dtype=float)
+            errors = estimated - observed
+            recomputed = (np.abs(errors).mean(), 1 - errors @ errors / sst, centered @ estimated / sst)
+            if row.n != len(points) or not np.allclose(
+                recomputed, [row.mae, row.predictive_r2, row.calibration_slope], rtol=0, atol=1e-6,
+            ):
+                raise ValueError(f"Figure 2 age predictions and metrics disagree for {stage}: {clock}")
+            axes.append(ax)
             density_artists.append(
                 _density_scatter(
-                    fig,
-                    axes[r_idx, c_idx],
-                    subset[xcol],
-                    subset[ycol],
-                    profile,
-                    plot_xlabel,
-                    plot_ylabel,
-                    limits,
-                    annotation,
-                    colorbar=False,
+                    fig, ax, observed, estimated, profile,
+                    "Chronological age (years)" if row_idx == 1 and col_idx == 1 else "",
+                    "Estimated age (years)" if col_idx == 0 else "",
+                    limits, shared_bins=True, gridsize=38,
                 )
             )
-            a_stats[f"{clock}_{c_idx + 1}"] = {
-                "r": float(row.pearson_r),
-                "mean_difference": float(row.mean_error),
-                "n": int(row.n),
-            }
-    if profile.name == "slide":
-        for ax, title in zip(
-            axes[0],
-            [
-                "Retinal vs age · shared axes",
-                "Clock vs age",
-                "Clock vs retinal",
-            ],
-        ):
             ax.set_title(
-                title,
-                fontweight="bold",
-                fontsize=profile.tick_font,
-                loc="left",
-                x=0.04,
-                pad=5,
+                f"{clock}\n{heading_text}\n"
+                f"MAE {row.mae:.2f} y   R² {row.predictive_r2:.3f}\n"
+                f"Slope {row.calibration_slope:.3f}",
+                fontsize=profile.annotation_font, fontweight="normal", pad=4,
             )
-        axes[0, 0].set_ylabel("Horvath")
-        axes[1, 0].set_ylabel("Hannum")
-        for ax in axes[1]:
-            ax.set_xlabel("Age (years)")
-    density_colorbar = fig.colorbar(
-        density_artists[-1],
-        ax=list(axes.ravel()),
-        orientation="horizontal",
-        fraction=0.025,
-        pad=0.07,
-    )
-    density_colorbar.set_label("point density")
-    panel_a = _panel_letter(axes[0, 0], "A", profile)
-    if profile.name == "slide":
-        panel_a.set_position((-0.30, 1.06))
-    axf = fig.add_subplot(outer[2, :])
+            a_stats.append({
+                "stage": stage, "clock": clock, "n": int(row.n), "mae": float(row.mae),
+                "predictive_r2": float(row.predictive_r2), "calibration_slope": float(row.calibration_slope),
+            })
+    high = max(float(artist.get_array().max()) for artist in density_artists)
+    for artist in density_artists:
+        artist.set_clim(1, high)
+    _add_colorbar(fig, density_artists[-1], ax=axes, cax=density_axis,
+                  label="Participants per hexbin")
+    axf = fig.add_subplot(outer[1])
     order = [
         "epigenetic_age_acceleration_difference",
         "epigenetic_age_acceleration_residual",
@@ -937,12 +910,12 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         0.02,
     )
     _panel_letter(axf, "B", profile)
-    _slide_title(axf, "Acceleration correlations", profile)
+    _manuscript_heading(axf, "Acceleration correlations", profile)
     records = [
         _record(
             "A",
             [point_source, metric_source],
-            list(axes.ravel()),
+            [heading, *axes],
             n=len(points),
             comparisons=a_stats,
         ),
@@ -969,11 +942,11 @@ def _phenotype_panels(
          "standardized_coefficient", "significant_original_fdr", "fdr_q_global", "n"],
     )
     outcomes = [
-        ("z_retinal_acceleration", "Retinal acceleration", RETINAL),
-        ("z_epigenetic_mean_acceleration", "Mean DNAm", EPIGENETIC),
+        ("z_retinal_acceleration", "Retinal Acceleration"),
+        ("z_epigenetic_mean_acceleration", "DNAm Acceleration"),
     ]
     selections = []
-    for outcome, _, _ in outcomes:
+    for outcome, _ in outcomes:
         rows = frame.loc[frame.outcome.eq(outcome) & frame.status.eq("Eligible")]
         if significant_only:
             rows = rows.loc[rows.significant_original_fdr]
@@ -983,22 +956,44 @@ def _phenotype_panels(
     maximum = max([
         0.05, *(float(rows.incremental_r2.max()) for rows in selections if not rows.empty)
     ])
-    fig = _figure(profile, 145 if significant_only else 160, 4.6)
-    axes = fig.subplots(1, 2, sharex=True, gridspec_kw={"wspace": 0.16})
+    fig = _figure(profile, 94 if significant_only else 160, 4.7)
+    if significant_only:
+        grid = fig.add_gridspec(2, 2, height_ratios=[1, 0.15], wspace=0.12)
+        axes = [fig.add_subplot(grid[0, col]) for col in range(2)]
+        legend_axes = [fig.add_subplot(grid[1, col]) for col in range(2)]
+    else:
+        axes = fig.subplots(1, 2, sharex=True, gridspec_kw={"wspace": 0.16})
+        legend_axes = [None, None]
+    sources = {
+        "Ocular history": ("Ocular history", "#1E355C"),
+        "Physical measurement or test": ("Physical measurement\nor test", RETINAL),
+        "Laboratory": ("Laboratory", "#90AAD5"),
+        "Internet use": ("Questionnaire: internet use,\nADL and function", EPIGENETIC),
+        "ADL and function": ("Questionnaire: internet use,\nADL and function", EPIGENETIC),
+    }
     records = []
     label_overrides = {
         "GS_EXAM_MAX_COM": "Maximum grip strength",
-        "INT_FRQWBSTS_MCQ": "Website frequency",
+        "INT_FRQWBSTS_MCQ": "Website-access frequency",
         "SPR_FVC_T1_COM": "Forced vital capacity",
         "DXA_WB_RARM_BMD_COM": "Right-arm bone density",
         "TON_CRF_L_COM": "Left corneal resistance",
         "VA_ETDRS_BOTH_NB_COM": "Bilateral ETDRS acuity",
     }
-    for ax, (_, title, color), rows, letter in zip(axes, outcomes, selections, "AB"):
+    for ax, legend, (_, title), rows, letter in zip(axes, legend_axes, outcomes, selections, "AB"):
+        if legend is not None:
+            legend.set_axis_off()
+        if not significant_only:
+            title = {"A": "Retinal acceleration", "B": "Mean DNAm"}[letter]
         ax.set_title(title, loc="left", pad=8)
         _panel_letter(ax, letter, profile)
-        ax.set_xlabel("ΔR² (%)")
-        ax.set_xlim(0, maximum * 110)
+        ax.set_xlabel(
+            "Incremental variance explained, ΔR² (%)"
+            if significant_only and profile.name == "publication" else "ΔR² (%)"
+        )
+        ax.set_xlim(0, maximum * 119)
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", color=LIGHT_GRAY, linewidth=0.6)
         if rows.empty:
             ax.text(0.5, 0.5, "No eligible associations", transform=ax.transAxes,
                     ha="center", va="center", wrap=True)
@@ -1012,11 +1007,26 @@ def _phenotype_panels(
                 for row in rows.itertuples()
             ]
             y = np.arange(len(rows))[::-1]
-            colors = np.where(rows.significant_original_fdr, color, NULL)
-            ax.barh(y, 100 * rows.incremental_r2, color=colors)
+            values = 100 * rows.incremental_r2
+            if legend is None:
+                color = RETINAL if letter == "A" else EPIGENETIC
+                ax.barh(y, values, color=np.where(rows.significant_original_fdr, color, NULL))
+            else:
+                domain_styles = [sources[domain] for domain in rows.domain]
+                bars = ax.barh(y, values, color=[color for _, color in domain_styles])
+                ax.bar_label(bars, fmt="%.2f", padding=2, fontsize=profile.annotation_font)
+                used = dict(domain_styles)
+                labels_in_order = [label for label in dict(sources.values()) if label in used]
+                legend.legend(
+                    [Rectangle((0, 0), 1, 1, color=used[label]) for label in labels_in_order],
+                    labels_in_order, loc="center" if letter == "A" else "center right",
+                    ncols=2 if letter == "A" else 1, frameon=False,
+                    fontsize=profile.annotation_font, handlelength=1.35, columnspacing=0.7,
+                )
             ax.set_yticks(y, labels)
         records.append(
-            _record(letter, [source], [ax], n=int(rows.n.min()) if not rows.empty else None,
+            _record(letter, [source], [ax, legend] if legend is not None else [ax],
+                    n=int(rows.n.min()) if not rows.empty else None,
                     associations=rows.to_dict("records"))
         )
     return fig, records
@@ -1062,8 +1072,8 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     )
     null = _read(outdir, null_src)
     nm = _read(outdir, null_met)
-    fig = _figure(profile, 174, 4.6)
-    gs = fig.add_gridspec(2, 2, width_ratios=[0.6, 0.4])
+    fig = _figure(profile, 195, 6.0)
+    gs = fig.add_gridspec(2, 2)
     axes = np.asarray(
         [
             [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])],
@@ -1072,24 +1082,13 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     )
     erow = em.iloc[0]
     limits = _equal_limits(eye.right_retinal_age, eye.left_retinal_age)
-    eye_annotation = (
-        [
-            f"$n$ = {fmt(erow.n_paired_participants, 'n')}",
-            f"$r$ = {fmt(erow.pearson_r, 'r')}; CCC = {fmt(erow.ccc, 'ccc')}",
-            f"MAE = {fmt(erow.mae_between_eyes_years, 'mae')} y",
-            f"R−L = {fmt(erow.mean_right_minus_left_years, 'years')} y",
-        ]
-        if profile.name == "slide"
-        else [
-            f"$n$ = {fmt(erow.n_paired_participants, 'n')}",
-            f"$r$ = {fmt(erow.pearson_r, 'r')}",
-            f"CCC = {fmt(erow.ccc, 'ccc')}",
-            f"mean difference = {fmt(erow.mean_right_minus_left_years, 'years')} y",
-            f"SD = {fmt(erow.sd_right_minus_left_years, 'years')} y",
-            f"MAE = {fmt(erow.mae_between_eyes_years, 'mae')} y",
-        ]
-    )
-    _density_scatter(
+    eye_annotation = [
+        "Inter-eye agreement",
+        f"$n$ = {fmt(erow.n_paired_participants, 'n')}; $r$ = {fmt(erow.pearson_r, 'r')}",
+        f"MAE = {fmt(erow.mae_between_eyes_years, 'mae')} y; CCC = {fmt(erow.ccc, 'ccc')}",
+        f"Right − left = {fmt(erow.mean_right_minus_left_years, 'years')} y; SD = {fmt(erow.sd_right_minus_left_years, 'years')} y",
+    ]
+    eye_density = _density_scatter(
         fig,
         axes[0, 0],
         eye.right_retinal_age,
@@ -1098,12 +1097,15 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         "Right-eye age" if profile.name == "slide" else "Right-eye retinal age (years)",
         "Left-eye age" if profile.name == "slide" else "Left-eye retinal age (years)",
         limits,
-        eye_annotation,
+    )
+    _plot_header(axes[0, 0], eye_annotation, profile)
+    _add_colorbar(
+        fig, eye_density, ax=axes[0, 0], fraction=0.045,
+        pad=0.035, label="Participants per hexbin",
     )
     letter_a = _panel_letter(axes[0, 0], "A", profile)
     if profile.name == "slide":
         letter_a.set_position((-0.24, 1.06))
-    _slide_title(axes[0, 0], "Inter-eye agreement", profile)
     analyses = [
         "primary_unadjusted",
         "primary_retinal_cataract_adjusted",
@@ -1156,66 +1158,28 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
             linewidth=profile.line_width,
         )
         axes[0, 1].add_patch(rect)
-    cb = fig.colorbar(
-        image, ax=axes[0, 1], orientation="horizontal", fraction=0.07, pad=0.17
+    cb = _add_colorbar(
+        fig,
+        image, ax=axes[0, 1], fraction=0.045, pad=0.035
     )
     cb.set_label(MINUS + "log10 q")
     letter_b = _panel_letter(axes[0, 1], "B", profile)
     if profile.name == "slide":
         letter_b.set_position((-0.24, 1.06))
-    _slide_title(axes[0, 1], "Robustness heatmap", profile)
-    if profile.name == "slide":
-        axes[0, 1].set_title(
-            "Robustness\nFDR global: primary\nwithin-spec: others",
-            fontweight="bold",
-            fontsize=profile.tick_font,
-            loc="left",
-            x=0.04,
-            pad=5,
-        )
-        axes[0, 1].text(
-            0.98,
-            0.02,
-            "hatched = not tested",
-            transform=axes[0, 1].transAxes,
-            ha="right",
-            va="bottom",
-            fontsize=profile.annotation_font,
-            color=NULL,
-            bbox={
-                "boxstyle": "round,pad=0.12",
-                "facecolor": WHITE,
-                "edgecolor": LIGHT_GRAY,
-                "alpha": 0.92,
-            },
-        )
-    else:
-        axes[0, 1].text(
-            0.5,
-            -0.47,
-            "Primary: questionnaire-wide global FDR\nSensitivity columns: within-specification FDR",
-            transform=axes[0, 1].transAxes,
-            ha="center",
-            va="top",
-            fontsize=profile.annotation_font,
-        )
+    _plot_header(
+        axes[0, 1],
+        ["Primary: global FDR", "Others: within-specification FDR", "Hatched = not tested"],
+        profile,
+    )
     lrow = lm.loc[lm["analysis"].astype(str).str.startswith("All participants")].iloc[0]
     limits = _equal_limits(lp.retinal_acceleration_bl, lp.retinal_acceleration_f1)
-    long_annotation = (
-        [
-            f"$n$ = {fmt(lrow.n, 'n')}; $r$ = {fmt(lrow.acceleration_stability_r, 'r')}",
-            f"increasing = {fmt(lrow.direction_correct_proportion, 'percent')}",
-            f"mean follow-up = {fmt(lrow.mean_followup_years, 'years')} y",
-        ]
-        if profile.name == "slide"
-        else [
-            f"$n$ = {fmt(lrow.n, 'n')}",
-            f"$r$ = {fmt(lrow.acceleration_stability_r, 'r')}",
-            f"increasing = {fmt(lrow.direction_correct_proportion, 'percent')}",
-            f"mean follow-up = {fmt(lrow.mean_followup_years, 'years')} y",
-        ]
-    )
-    _density_scatter(
+    long_annotation = [
+        "Longitudinal stability",
+        f"$n$ = {fmt(lrow.n, 'n')}; $r$ = {fmt(lrow.acceleration_stability_r, 'r')}",
+        f"Increasing = {fmt(lrow.direction_correct_proportion, 'percent')}",
+        f"Mean follow-up = {fmt(lrow.mean_followup_years, 'years')} y",
+    ]
+    longitudinal_density = _density_scatter(
         fig,
         axes[1, 0],
         lp.retinal_acceleration_bl,
@@ -1228,12 +1192,15 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         if profile.name == "slide"
         else "Follow-up retinal acceleration (years)",
         limits,
-        long_annotation,
+    )
+    _plot_header(axes[1, 0], long_annotation, profile)
+    _add_colorbar(
+        fig, longitudinal_density, ax=axes[1, 0], fraction=0.045,
+        pad=0.035, label="Participants per hexbin",
     )
     letter_c = _panel_letter(axes[1, 0], "C", profile)
     if profile.name == "slide":
         letter_c.set_position((-0.24, 1.06))
-    _slide_title(axes[1, 0], "Longitudinal stability", profile)
     corr_col = next(
         (
             c
@@ -1253,30 +1220,14 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     null_high = float(null[corr_col].max())
     null_pad = max((null_high - null_low) * 0.08, 0.001)
     axes[1, 1].set_xlim(null_low - null_pad, null_high + null_pad)
-    axes[1, 1].annotate(
-        f"observed $r$ = {fmt(observed, 'r')} · off-scale",
-        xy=(0.99, 0.35),
-        xycoords="axes fraction",
-        xytext=(0.96, 0.08),
-        textcoords="axes fraction",
-        ha="right",
-        va="bottom",
-        arrowprops={"arrowstyle": "->", "color": RETINAL},
-        fontsize=profile.annotation_font,
-        bbox={
-            "boxstyle": "round,pad=0.15",
-            "facecolor": WHITE,
-            "edgecolor": LIGHT_GRAY,
-            "alpha": 0.92,
-        },
-    )
     axes[1, 1].set_xlabel("Matched-null Pearson r")
     axes[1, 1].set_ylabel("Count")
-    _annotation_box(
+    _plot_header(
         axes[1, 1],
         [
-            f"mean = {fmt(nrow.random_matched_r_mean, 'r')}",
-            f"empirical p = {fmt(nrow.same_participant_r_empirical_p, 'p')}",
+            f"Observed $r$ = {fmt(observed, 'r')} (off scale)",
+            f"Null mean $r$ = {fmt(nrow.random_matched_r_mean, 'r')}",
+            f"Empirical $p$ = {fmt(nrow.same_participant_r_empirical_p, 'p')}",
             f"$n$ = {fmt(nrow.n_matched_participants, 'n')}",
         ],
         profile,
@@ -1284,7 +1235,6 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     letter_d = _panel_letter(axes[1, 1], "D", profile)
     if profile.name == "slide":
         letter_d.set_position((-0.24, 1.06))
-    _slide_title(axes[1, 1], "Matched-null", profile)
     return fig, [
         _record(
             "A",
@@ -1316,12 +1266,14 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
 def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
     prediction_src = Source("manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv", 5)
     clinical_src = Source("manuscript_figure5/03_statistics/separate_clock_associations.csv", 5)
+    flow_src = Source("manuscript_figure5/03_statistics/cohort_flow.csv", 5)
+    flow = _read(outdir, flow_src, ["stage", "outcome", "events"])
     prediction = _read(outdir, prediction_src, [
         "direction_label", "n", "delta_r2_beyond_age", "delta_r2_ci_low", "delta_r2_ci_high",
     ])
     clinical = _read(outdir, clinical_src, [
         "stage", "status", "metric", "outcome_label", "n", "events",
-        "effect_ratio", "ci_low", "ci_high", "q_global",
+        "effect_ratio", "ci_low", "ci_high", "q_global", "outcome",
     ])
     metrics = {
         "retinal": ("Retinal", RETINAL, "o"),
@@ -1331,23 +1283,35 @@ def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         "eeaa": ("EEAA", "#376987", "v"),
     }
     supported = clinical.loc[clinical.status.eq("ok") & clinical.metric.isin(metrics)].copy()
-    fig = _figure(profile, 182, 6.0)
-    grid = fig.add_gridspec(3, 2, height_ratios=[0.85, 0.14, 1.65], wspace=0.10)
+    fig = _figure(profile, 173, 6.0)
+    grid = fig.add_gridspec(2, 2, height_ratios=[0.85, 1.65], wspace=0.10)
     ax_a, ax_b = fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[0, 1])
-    ax_c, ax_d = fig.add_subplot(grid[2, 0]), fig.add_subplot(grid[2, 1])
-    legend_ax = fig.add_subplot(grid[1, :])
-    legend_ax.set_axis_off()
+    ax_c, ax_d = fig.add_subplot(grid[1, 0]), fig.add_subplot(grid[1, 1])
     for ax, letter, label in zip(
         [ax_a, ax_b, ax_c, ax_d], "ABCD",
-        ["Cross-clock prediction", "Disease burden", "Prevalent disease", "Incident disease"],
+        ["Bidirectional Prediction Beyond Chronological Age", "Disease Burden by Acceleration Measure",
+         "Disease Prevalence by Biomarker", "Disease Incidence by Biomarker"],
     ):
         _panel_letter(ax, letter, profile)
-        _slide_title(ax, label, profile)
-    _forest(
-        ax_a, prediction.direction_label.str.replace("Both DNAm ages", "Both DNAm", regex=False),
-        100 * prediction.delta_r2_beyond_age, 100 * prediction.delta_r2_ci_low,
-        100 * prediction.delta_r2_ci_high, None, profile, "Held-out ΔR² (pp, 95% CI)", RETINAL,
-    )
+        if ax in (ax_a, ax_b):
+            label = label.replace(" Beyond ", "\nBeyond ").replace(" by ", "\nby ")
+        if profile.name == "slide" and ax in (ax_c, ax_d):
+            label = label.split(" by ")[0]
+        _manuscript_heading(ax, label, profile, serif=True)
+    ax_a.axvline(0, linestyle="--", color=REFERENCE, linewidth=0.75)
+    prediction_labels = prediction.direction_label.str.replace("Both DNAm ages", "Both DNAm", regex=False)
+    for position, row in enumerate(prediction.itertuples()):
+        color = RETINAL if row.direction_label.startswith("Retinal") else EPIGENETIC
+        ax_a.errorbar(
+            100 * row.delta_r2_beyond_age, position,
+            xerr=[[100 * (row.delta_r2_beyond_age - row.delta_r2_ci_low)],
+                  [100 * (row.delta_r2_ci_high - row.delta_r2_beyond_age)]],
+            fmt="o", color=color, capsize=2,
+        )
+    ax_a.set_yticks(range(len(prediction_labels)), prediction_labels)
+    ax_a.set_ylim(len(prediction_labels) - 0.5, -0.5)
+    extent = max(abs(prediction.delta_r2_ci_low).max(), abs(prediction.delta_r2_ci_high).max()) * 115
+    ax_a.set(xlim=(-extent, extent), xlabel="ΔR² (percentage points; 95% CI)")
     burden = supported.loc[supported.stage.eq("burden")].set_index("metric").reindex(metrics)
     if burden.effect_ratio.isna().any():
         raise MissingFigureInput("Figure 5B requires all five displayed disease-burden estimates")
@@ -1364,9 +1328,6 @@ def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         mpl.lines.Line2D([], [], color=color, marker=marker, linestyle="none", markersize=4)
         for _, color, marker in metrics.values()
     ]
-    legend_ax.legend(handles, [item[0] for item in metrics.values()],
-                     loc="center", ncols=len(metrics), frameon=False,
-                     columnspacing=1, handletextpad=0.3)
     disease = supported.loc[supported.stage.isin(["prevalent", "incident"])].copy()
     if disease.empty:
         raise MissingFigureInput("Figure 5C/D lack eligible disease estimates")
@@ -1382,25 +1343,48 @@ def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         work = disease.loc[disease.stage.eq(stage)]
         if work.empty:
             raise MissingFigureInput(f"Figure 5{letter} lacks eligible {stage} disease estimates")
-        labels = work[["outcome_label", "events", "n"]].drop_duplicates().reset_index(drop=True)
-        if labels.outcome_label.duplicated().any():
+        labels = work[["outcome", "outcome_label", "events", "n"]].drop_duplicates().set_index("outcome")
+        if not labels.index.is_unique:
             raise ValueError(f"Figure 5{letter} requires shared participants within each disease")
-        positions = {label: y for y, label in enumerate(labels.outcome_label)}
+        order = ["diabetes", "hypertension", "heart_disease", "asthma_or_copd", "osteoporosis",
+                 "low_back_pain", "arthritis_any", "cancer"]
+        no_estimate = flow.loc[flow.stage.eq(stage)].set_index("outcome")["events"]
+        order.extend(outcome for outcome in labels.index if outcome not in order)
+        positions = {outcome: y for y, outcome in enumerate(order)}
+        for y in range(len(order)):
+            ax.axhline(y, color=LIGHT_GRAY, linewidth=0.6, zorder=0)
         ax.axvline(0, linestyle="--", color=NULL, linewidth=0.75)
         for offset, (key, (_, color, marker)) in zip(np.linspace(-0.30, 0.30, len(metrics)), metrics.items()):
             rows = work.loc[work.metric.eq(key)]
-            ax.errorbar(rows.coefficient, rows.outcome_label.map(positions) + offset,
+            ax.errorbar(rows.coefficient, rows.outcome.map(positions) + offset,
                         xerr=np.vstack([rows.coefficient - rows.lo, rows.hi - rows.coefficient]),
                         fmt="none", color=color, linewidth=0.65, capsize=0)
             for row in rows.itertuples():
-                ax.plot(row.coefficient, positions[row.outcome_label] + offset, marker=marker,
+                ax.plot(row.coefficient, positions[row.outcome] + offset, marker=marker,
                         ms=3.0, mec=color, mfc=color if row.q_global < 0.05 else WHITE)
-        ax.set_yticks(range(len(labels)),
-                      [f"{r.outcome_label}\n{int(r.events)}/{int(r.n):,}" for r in labels.itertuples()])
-        ax.set_ylim(len(labels) - 0.5, -0.5)
+        tick_labels = []
+        for outcome in order:
+            if outcome in labels.index:
+                row = labels.loc[outcome]
+                tick_labels.append(f"{row.outcome_label}\n{int(row.events)}/{int(row.n):,}")
+            else:
+                disease_label = "Asthma or COPD" if outcome == "asthma_or_copd" else outcome.replace("_", " ").capitalize()
+                events = no_estimate.get(outcome, np.nan)
+                tick_labels.append(f"{disease_label}\n{int(events)} events" if pd.notna(events) else disease_label)
+                ax.text(0, positions[outcome], "Not estimated", ha="center", va="center",
+                        fontsize=profile.annotation_font, color=NULL,
+                        bbox={"facecolor": WHITE, "edgecolor": "none", "pad": 1})
+        ax.set_yticks(range(len(order)), tick_labels)
+        ax.set_ylim(len(order) - 0.5, -0.5)
         ax.set_xlim(-limit, limit)
-        ax.set_xlabel("Log odds ratio per SD")
-        records.append(_record(letter, [clinical_src], [ax], n=int(work.n.min()),
+        ax.set_xlabel("Log odds ratio per SD (95% CI)")
+        ax.legend(
+            handles, [item[0] for item in metrics.values()], loc="lower center",
+            bbox_to_anchor=(0.5, 1.01), ncols=3, frameon=False,
+            fontsize=profile.tick_font, columnspacing=1, handletextpad=0.3,
+        )
+        ax.set_title(ax.get_title(), pad=30 if profile.name == "publication" else 42)
+        records.append(_record(letter, [clinical_src, flow_src], [ax], n=int(work.n.min()),
                                associations=work.drop(columns=["lo", "hi"]).to_dict("records")))
     return fig, records
 
@@ -1478,7 +1462,7 @@ def _heatmap_panel(
     ax.set_yticks(range(matrix.shape[0]), matrix.index.astype(str))
     ax.set_xlabel(columns.replace("_", " "))
     ax.set_ylabel("")
-    cb = fig.colorbar(im, ax=ax, orientation="horizontal", fraction=0.07, pad=0.16)
+    cb = _add_colorbar(fig, im, ax=ax, orientation="horizontal", fraction=0.07, pad=0.16)
     cb.set_label(label)
 
 
@@ -1497,11 +1481,14 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         bin_source,
         ["target_mean", "mae", "mean_error", "calibration_slope"],
     ).sort_values("target_mean", kind="stable")
-    fig = _figure(profile, 224, 4.6)
+    fig = _figure(profile, 166, 6.0)
     grid = fig.add_gridspec(3, 6, height_ratios=[1, 1, 0.68])
     scatter_axes = [fig.add_subplot(grid[0, 2 * i : 2 * i + 2]) for i in range(3)]
     bland_axes = [fig.add_subplot(grid[1, 2 * i : 2 * i + 2]) for i in range(3)]
     bottom_axes = [fig.add_subplot(grid[2, :3]), fig.add_subplot(grid[2, 3:])]
+    slope_axis = bottom_axes[1].twinx()
+    slope_axis._clsa_overlay_parent = bottom_axes[1]
+    slope_axis.spines["right"].set_visible(True)
     analysis_specs = [
         ("Retinal age", "Chronological age head: participant"),
         ("Horvath DNAm age", "Horvath DNAm age head: baseline participant"),
@@ -1535,36 +1522,22 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         scatter_ax.set_xlim(limits)
         scatter_ax.set_ylim(limits)
         scatter_ax.set_aspect("equal", adjustable="box")
-        scatter_ax.set_xlabel("" if profile.name == "slide" else "Observed age (years)")
+        scatter_ax.set_xlabel("Observed age (years)")
         scatter_ax.set_ylabel(
-            "Predicted age"
+            "Predicted age (years)"
             if profile.name == "slide" and index == 0
             else ""
             if profile.name == "slide"
             else "Predicted age (years)"
         )
-        annotation_lines = (
-            [
-                f"$n$ = {fmt(row.n, 'n')}",
-                f"MAE = {fmt(row.mae, 'mae')} y",
+        heading = label.replace(" DNAm age", "").replace(" epigenetic age", "")
+        lines = [heading, f"$n$ = {fmt(row.n, 'n')}; MAE = {fmt(row.mae, 'mae')} y"]
+        if profile.name == "publication":
+            lines.extend([
                 f"$R^2$ = {fmt(row.r2, 'r2')}; $r$ = {fmt(row.pearson_r, 'r')}",
-                f"slope = {fmt(row.calibration_slope, 'slope')}",
-                f"CCC = {fmt(row.ccc, 'ccc')}",
-            ]
-            if profile.name == "slide"
-            else [
-                f"$n$ = {fmt(row.n, 'n')}",
-                f"MAE = {fmt(row.mae, 'mae')} y",
-                f"$R^2$ = {fmt(row.r2, 'r2')}",
-                f"$r$ = {fmt(row.pearson_r, 'r')}",
-                f"slope = {fmt(row.calibration_slope, 'slope')}",
-                f"CCC = {fmt(row.ccc, 'ccc')}",
-            ]
-        )
-        if profile.name == "slide":
-            _annotation_box(scatter_ax, annotation_lines[:2], profile)
-        else:
-            _annotation_box(scatter_ax, annotation_lines, profile)
+                f"Slope = {fmt(row.calibration_slope, 'slope')}; CCC = {fmt(row.ccc, 'ccc')}",
+            ])
+        _plot_header(scatter_ax, lines, profile)
         difference = work.predicted_age.to_numpy(float) - work.target_age.to_numpy(
             float
         )
@@ -1589,19 +1562,14 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         bland_ax.axhline(
             mean_difference - spread, color=NULL, linestyle="--", linewidth=0.75
         )
-        bland_ax.set_xlabel("" if profile.name == "slide" else "Mean age (years)")
+        bland_ax.set_xlabel("Mean age (years)")
         bland_ax.set_ylabel(
-            "Difference"
+            "Difference (years)"
             if profile.name == "slide" and index == 0
             else ""
             if profile.name == "slide"
             else "Predicted minus observed (years)"
         )
-        short_title = label.replace(" DNAm age", "").replace(" epigenetic age", "")
-        _slide_title(scatter_ax, short_title, profile)
-        if profile.name == "slide":
-            scatter_ax.set_title("", loc="left")
-            scatter_ax.set_title(short_title, fontweight="bold", loc="center", x=0.5)
         a_stats[label] = row.to_dict()
         if index == 0:
             panel_a = _panel_letter(scatter_ax, "A", profile)
@@ -1610,50 +1578,27 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     high = max(float(hb.get_array().max()) for hb in hexbins)
     for hb in hexbins:
         hb.set_clim(1, high)
-    colorbar = fig.colorbar(
-        hexbins[-1],
-        ax=[*scatter_axes, *bland_axes] if profile.name == "slide" else scatter_axes,
-        orientation="vertical" if profile.name == "slide" else "horizontal",
-        fraction=0.018 if profile.name == "slide" else 0.025,
-        pad=0.02 if profile.name == "slide" else 0.08,
+    _add_colorbar(
+        fig, hexbins[-1], ax=[*scatter_axes, *bland_axes],
+        orientation="vertical", fraction=0.018, pad=0.02,
+        label="Participants per hexbin",
     )
-    colorbar.set_label("Density" if profile.name == "slide" else "point density")
     bottom_axes[0].plot(bins.target_mean, bins.mae, marker="o", color=RETINAL)
-    bottom_axes[0].set_xlabel(
-        "Age-bin midpoint"
-        if profile.name == "slide"
-        else "Mean chronological age in 5-year bin"
+    bottom_axes[0].set(xlabel="Mean age in bin (years)", ylabel="MAE (years)")
+    _manuscript_heading(bottom_axes[0], "Age-bin error", profile)
+    mean_line, = bottom_axes[1].plot(
+        bins.target_mean, bins.mean_error, marker="o", color=RETINAL, label="Mean error",
     )
-    bottom_axes[0].set_ylabel(
-        "Error (years)" if profile.name == "slide" else "MAE (years)"
+    slope_line, = slope_axis.plot(
+        bins.target_mean, bins.calibration_slope, marker="s", color=NULL, label="Calibration slope",
     )
-    bottom_axes[1].plot(
-        bins.target_mean,
-        bins.mean_error,
-        marker="o",
-        color=RETINAL,
-        label="Bias" if profile.name == "slide" else "Mean error",
-    )
-    bottom_axes[1].plot(
-        bins.target_mean,
-        bins.calibration_slope,
-        marker="o",
-        color=NULL,
-        label="Slope" if profile.name == "slide" else "Calibration slope",
-    )
-    bottom_axes[1].axhline(0, linestyle="--", color=REFERENCE, linewidth=0.75)
-    bottom_axes[1].set_xlabel(
-        "Age-bin midpoint"
-        if profile.name == "slide"
-        else "Mean chronological age in 5-year bin"
-    )
-    bottom_axes[1].set_ylabel(
-        "Metric" if profile.name == "slide" else "Calibration metric"
-    )
+    bottom_axes[1].axhline(0, linestyle="--", color=RETINAL, linewidth=0.6)
+    bottom_axes[1].set(xlabel="Mean age in bin (years)", ylabel="Mean error (years)")
+    slope_axis.set_ylabel("Calibration slope")
+    bottom_axes[1].set_title("Age-bin calibration", fontweight="bold", pad=20)
     bottom_axes[1].legend(
-        frameon=False,
-        loc="upper right",
-        ncols=2 if profile.name == "slide" else 1,
+        handles=[mean_line, slope_line], frameon=False, loc="lower center",
+        bbox_to_anchor=(0.5, 1.01), ncols=2, fontsize=profile.annotation_font,
     )
     panel_b = _panel_letter(bottom_axes[0], "B", profile)
     if profile.name == "slide":
@@ -1669,7 +1614,7 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         _record(
             "B",
             [bin_source],
-            bottom_axes,
+            [*bottom_axes, slope_axis],
             n=int(pd.to_numeric(bins["n"], errors="coerce").min()),
             age_bins=int(len(bins)),
         ),
@@ -1739,13 +1684,12 @@ def _build_s11(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
     axes[1, 0].axvline(0, color=REFERENCE, linestyle="--", linewidth=0.75)
     axes[1, 0].set_yticks([1, 0], ["Same participant", "Matched null"])
     axes[1, 0].set_xlabel("Baseline-follow-up acceleration r")
-    _annotation_box(
+    _plot_header(
         axes[1, 0],
-        [f"empirical p = {fmt(identity_row.same_participant_r_empirical_p, 'p')}"],
+        ["Identity-matched control", f"Empirical $p$ = {fmt(identity_row.same_participant_r_empirical_p, 'p')}"],
         profile,
     )
     _panel_letter(axes[1, 0], "C", profile)
-    _slide_title(axes[1, 0], "Identity-matched control", profile)
 
     term_labels = {
         "retinal_acceleration_bl": "Baseline acceleration",
@@ -1855,7 +1799,7 @@ def _build_supplement(
         1 if fid in {"S3", "S7"} or stack_for_slide else (2 if len(entries) > 1 else 1)
     )
     nrows = math.ceil(len(entries) / ncols)
-    height_mm = 155 if fid == "S2" else min(220, 80 + 55 * nrows)
+    height_mm = {"S2": 155, "S4": 110}.get(fid, min(220, 80 + 55 * nrows))
     height_slide = {"S2": 5.7, "S6": 5.3}.get(fid, min(4.6, 2.4 + 1.7 * nrows))
     fig = _figure(profile, height_mm, height_slide)
     if profile.name == "slide" and fid == "S6":
@@ -1879,7 +1823,7 @@ def _build_supplement(
             "S10": "Epigenetic-definition robustness",
             "S11": "Longitudinal repeatability and quality",
         }[fid]
-        if fid != "S2":
+        if fid not in {"S2", "S4"}:
             _slide_title(ax, title, profile)
         # Preserve familiar scientific encodings where the persisted schema permits.
         if fid == "S2" and idx == 0:
@@ -1998,10 +1942,16 @@ def _build_supplement(
         elif fid == "S4" and idx == 0:
             work = frame.copy()
             component_labels = {
-                "Shared aging": "Shared\nDNAm",
-                "Retinal vs epigenetic": "Retinal vs\nDNAm",
-                "Horvath vs Hannum": "Horvath vs\nHannum",
+                "Shared aging": "Shared aging",
+                "Retinal vs epigenetic": "Retinal vs epigenetic",
+                "Horvath vs Hannum": "Horvath vs Hannum",
             }
+            if profile.name == "slide":
+                component_labels = {
+                    "Shared aging": "Shared aging",
+                    "Retinal vs epigenetic": "Retinal vs\nDNAm",
+                    "Horvath vs Hannum": "Horvath vs\nHannum",
+                }
             x = np.arange(len(work))
             width = 0.24
             for offset, column, label, color in (
@@ -2016,17 +1966,21 @@ def _build_supplement(
                 work["component_role"]
                 .map(component_labels)
                 .fillna(work["component_role"]),
+                rotation=22 if profile.name == "publication" else 0,
+                ha="right" if profile.name == "publication" else "center",
             )
             ax.set_ylabel("PCA loading")
-            ax.legend(frameon=False)
-            _slide_title(ax, "PCA loadings", profile)
+            ax.legend(frameon=False, loc="upper right")
+            _manuscript_heading(ax, "PCA loadings per model", profile)
         elif fid == "S4" and idx == 1:
             work = frame.copy()
             y = np.arange(len(work))[::-1]
-            ax.barh(y, work["participants"], color=NULL)
+            bars = ax.barh(y, work["participants"], color=NULL)
+            ax.bar_label(bars, padding=3, fontsize=profile.annotation_font)
+            ax.set_xlim(0, work.participants.max() * 1.14)
             ax.set_yticks(y, work["three_clock_profile"].astype(str))
             ax.set_xlabel("Participants")
-            _slide_title(ax, "Discordance profiles", profile)
+            _manuscript_heading(ax, "Three-clock acceleration profiles", profile)
         elif fid == "S5":
             work = frame.loc[
                 frame.get("manuscript_eligible", True).astype(bool)
@@ -2208,24 +2162,11 @@ def _build_supplement(
                 loc="lower right",
                 bbox_to_anchor=(1.0, 1.02),
             )
+            s8_header = ["Clock–comorbidity associations"] if profile.name == "slide" else []
             if not work["significant_fdr_0_05"].fillna(False).any():
-                ax.text(
-                    0.98,
-                    0.03,
-                    "none significant after FDR",
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="bottom",
-                    fontsize=profile.annotation_font,
-                    color=NULL,
-                    bbox={
-                        "boxstyle": "round,pad=0.15",
-                        "facecolor": WHITE,
-                        "edgecolor": LIGHT_GRAY,
-                        "alpha": 0.92,
-                    },
-                )
-            _slide_title(ax, "Clock–comorbidity associations", profile)
+                s8_header.append("No associations met the FDR cutoff")
+            if s8_header:
+                _plot_header(ax, s8_header, profile)
         elif fid == "S8" and idx == 1:
             work = frame.loc[frame["delta_auc_vs_base"].notna()].copy()
             model_labels = {
@@ -2383,6 +2324,9 @@ def _build_manuscript_s2(
     long_src = Source("figure_04_longitudinal_points.parquet", 53)
     long_met = Source("longitudinal_retinal_change_repeatability.csv", 53)
     sensitivity_src = Source("acuity_grip_cataract_quality_sensitivity.csv", 37)
+    primary_src = Source("restricted_phenotypes/all_restricted_associations.csv", 38)
+    primary = _read(outdir, primary_src)
+    primary = primary.loc[primary.outcome.eq("z_retinal_acceleration")].set_index("variable")
     eye = _read(outdir, eye_src, ["right_retinal_age", "left_retinal_age"])
     agreement = _read(outdir, eye_met).iloc[0]
     longitudinal = _read(outdir, long_src, ["retinal_acceleration_bl", "retinal_acceleration_f1"])
@@ -2390,18 +2334,20 @@ def _build_manuscript_s2(
     stability = stability.loc[stability.analysis.str.startswith("All participants")].iloc[0]
     effect = _read(outdir, sensitivity_src)
     variables = {
-        "GS_EXAM_MAX_COM": ("Maximum grip", RETINAL, "o"),
-        "VA_ETDRS_BOTH_NB_COM": ("Bilateral ETDRS", EPIGENETIC, "s"),
+        "GS_EXAM_MAX_COM": "Maximum grip strength",
+        "VA_ETDRS_BOTH_NB_COM": "Bilateral ETDRS acuity",
     }
     specifications = {
         "primary_unadjusted": "Primary",
-        "primary_retinal_cataract_adjusted": "Cataract-adjusted",
-        "strict_quality_unadjusted": "Strict quality",
-        "strict_quality_cataract_adjusted": "Strict + cataract",
+        "primary_retinal_cataract_adjusted": "+ cataract adjustment",
+        "strict_quality_unadjusted": "Strict image quality",
+        "strict_quality_cataract_adjusted": "Strict quality + cataract",
     }
-    fig = _figure(profile, 126, 4.65)
-    grid = fig.add_gridspec(2, 2, height_ratios=[1.2, 1], wspace=0.09)
-    ax_a, ax_b, ax_c = (fig.add_subplot(grid[i]) for i in [(0, 0), (0, 1), (1, slice(None))])
+    fig = _figure(profile, 169, 6.0)
+    grid = fig.add_gridspec(2, 1, height_ratios=[1.2, 1])
+    top = grid[0].subgridspec(1, 2, wspace=0.10)
+    ax_a, ax_b = (fig.add_subplot(top[0, col]) for col in range(2))
+    ax_c = fig.add_subplot(grid[1])
     mean_age = (eye.right_retinal_age + eye.left_retinal_age) / 2
     difference = eye.right_retinal_age - eye.left_retinal_age
     a = ax_a.hexbin(mean_age, difference, gridsize=35, mincnt=1, cmap="viridis", rasterized=True)
@@ -2409,36 +2355,125 @@ def _build_manuscript_s2(
     spread = 1.96 * agreement.sd_right_minus_left_years
     for limit, style in [(mean, "-"), (mean - spread, "--"), (mean + spread, "--")]:
         ax_a.axhline(limit, linestyle=style, color=REFERENCE, linewidth=0.75)
-    ax_a.set(xlabel="Mean inter-eye age (years)", ylabel="Right − left age (years)")
+    ax_a.set(xlabel="Mean inter-eye age (years)\n"
+             f"$n$ = {fmt(agreement.n_paired_participants, 'n')}; bias = {fmt(mean, 'years')} y\n"
+             f"95% limits: {fmt(mean-spread, 'years')} to {fmt(mean+spread, 'years')} y",
+             ylabel="Right − left age (years)")
+    ax_a.xaxis.label.set_size(profile.annotation_font)
     x, y = longitudinal.retinal_acceleration_bl, longitudinal.retinal_acceleration_f1
     b = ax_b.hexbin(x, y, gridsize=35, mincnt=1, cmap="viridis", rasterized=True)
     bounds = _equal_limits(x, y)
     ax_b.plot(bounds, bounds, "--", color=REFERENCE, linewidth=0.75)
-    ax_b.set(xlim=bounds, ylim=bounds, xlabel="Baseline acceleration", ylabel="Follow-up acceleration")
-    high = max(float(item.get_array().max()) for item in (a, b))
-    for plot in (a, b):
-        plot.set_clim(1, high)
-    fig.colorbar(b, ax=[ax_a, ax_b], label="Participants per hexbin", fraction=0.025, pad=0.04)
-    ax_c.axhline(0, linestyle="--", color=NULL, linewidth=0.75)
-    records = []
-    for offset, (variable, (label, color, marker)) in zip((-0.13, 0.13), variables.items()):
-        rows = effect.loc[effect.variable.eq(variable)].set_index("analysis").reindex(specifications)
-        estimate = rows.standardized_coefficient.to_numpy(float)
-        low, high = rows.coefficient_ci_low.to_numpy(float), rows.coefficient_ci_high.to_numpy(float)
-        ax_c.errorbar(np.arange(len(rows)) + offset, estimate, yerr=[estimate-low, high-estimate],
-                      label=label, color=color, fmt=marker, capsize=2)
-        records.extend(rows.reset_index().to_dict("records"))
-    ax_c.set_xticks(range(len(specifications)), list(specifications.values()))
-    ax_c.set_ylabel("Standardized β (95% CI)")
-    ax_c.legend(loc="upper center", frameon=False, ncols=2, bbox_to_anchor=(0.5, 1.18))
-    for ax, letter in zip((ax_a, ax_b, ax_c), "ABC"):
-        _panel_letter(ax, letter, profile)
+    ax_b.set(xlim=bounds, ylim=bounds,
+             xlabel="Baseline acceleration (years)\n"
+             f"$n$ = {fmt(stability.n, 'n')}; $r$ = {fmt(stability.acceleration_stability_r, 'r')}\n"
+             f"Mean follow-up = {fmt(stability.mean_followup_years, 'years')} y",
+             ylabel="Follow-up acceleration\n(years)" if profile.name == "slide"
+             else "Follow-up acceleration (years)")
+    ax_b.xaxis.label.set_size(profile.annotation_font)
+    for plot, ax in [(a, ax_a), (b, ax_b)]:
+        _add_colorbar(
+            fig, plot, ax=ax, orientation="horizontal", fraction=0.06, pad=0.13,
+            label="Participants per hexbin",
+        )
+    combined_rows = []
+    for variable, label in variables.items():
+        rows = effect.loc[effect.variable.eq(variable)].set_index("analysis").reindex(specifications).copy()
+        rows["display_q"] = rows.fdr_q_within_analysis
+        for field in ("standardized_coefficient", "coefficient_ci_low", "coefficient_ci_high"):
+            rows.loc["primary_unadjusted", field] = primary.loc[variable, field]
+        rows.loc["primary_unadjusted", "display_q"] = primary.loc[variable, "fdr_q_global"]
+        rows["series_label"] = [f"{label} · {specifications[key]}" for key in rows.index]
+        combined_rows.append(rows.reset_index())
+    forest = pd.concat(combined_rows, ignore_index=True)
+    _forest(
+        ax_c, forest.series_label, forest.standardized_coefficient,
+        forest.coefficient_ci_low, forest.coefficient_ci_high, forest.display_q,
+        profile, "Standardized coefficient (95% CI)", RETINAL,
+    )
+    ax_c.axhline(3.5, color=LIGHT_GRAY, linewidth=0.7)
+    ax_c.xaxis.label.set_text(
+        "Standardized coefficient (95% CI)\n"
+        "Primary: scan-wide FDR; sensitivity: within-specification FDR"
+    )
+    ax_c.xaxis.label.set_size(profile.annotation_font)
+    for ax, letter, title in zip(
+        (ax_a, ax_b, ax_c), "ABC",
+        ("Inter-Eye\nRetinal-Age Agreement", "Same-Person\nLongitudinal Stability",
+         "Association Estimates Across Specifications"),
+    ):
+        panel = _panel_letter(ax, letter, profile)
+        if profile.name == "slide" and letter in "AB":
+            panel.set_position((-0.065, 1.12))
+        _manuscript_heading(ax, title, profile, serif=True)
     return fig, [
         _record("A", [eye_src, eye_met], [ax_a], n=int(agreement.n_paired_participants),
                 metrics=agreement.to_dict()),
         _record("B", [long_src, long_met], [ax_b], n=int(stability.n), metrics=stability.to_dict()),
-        _record("C", [sensitivity_src], [ax_c], associations=records),
+        _record("C", [sensitivity_src, primary_src], [ax_c],
+                associations=forest.to_dict("records")),
     ]
+
+
+def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
+    source = Source("table_S4_bmi_sensitivity.csv", 10)
+    fields = ["stage", "specification", "n", "estimable_associations",
+              "nominal_p_lt_0_05", "global_q_lt_0_05"]
+    frame = _read(outdir, source, fields)
+    stages = (
+        ("burden", "Observed disease count"),
+        ("burden_complete", "All nine conditions recorded"),
+    )
+    specs = ("matched_without_bmi", "matched_with_bmi")
+    fig = _figure(profile, 100, 4.1)
+    grid = fig.add_gridspec(2, 2, height_ratios=[0.25, 1])
+    header = fig.add_subplot(grid[0, :])
+    header.set_axis_off()
+    header.text(
+        0.5, 0.85, "Disease-Burden Associations With and Without BMI",
+        transform=header.transAxes, ha="center", va="center", fontfamily="serif",
+        fontsize=profile.axis_font, fontweight="bold",
+    )
+    series = (
+        ("nominal_p_lt_0_05", "Raw p < 0.05", "#D7E1EE"),
+        ("global_q_lt_0_05", "FDR q < 0.05", RETINAL),
+    )
+    handles = [Rectangle((0, 0), 1, 1, facecolor=color, edgecolor=RETINAL, label=label)
+               for _, label, color in series]
+    header.legend(handles=handles, loc="lower center", ncol=2, frameon=False)
+    records = []
+    for i, (stage, title) in enumerate(stages):
+        matched = pd.DataFrame([
+            _row(frame, frame.stage.eq(stage) & frame.specification.eq(spec), source, f"{stage}: {spec}")
+            for spec in specs
+        ])
+        if matched.n.nunique() != 1 or matched.estimable_associations.nunique() != 1:
+            raise ValueError(f"Figure S13 requires equal sample sizes and test counts for {stage}")
+        n = int(matched.n.iloc[0])
+        tests = int(matched.estimable_associations.iloc[0])
+        if n < 1 or tests != 7:
+            raise ValueError(f"Figure S13 requires all seven acceleration definitions and a matched sample for {stage}")
+        if not (matched.global_q_lt_0_05.le(matched.nominal_p_lt_0_05)
+                & matched.nominal_p_lt_0_05.le(tests) & matched.global_q_lt_0_05.ge(0)).all():
+            raise ValueError(f"Invalid significance counts for {stage}")
+
+        ax = fig.add_subplot(grid[1, i])
+        _panel_letter(ax, "AB"[i], profile).set_position((-0.09, 1.01))
+        _manuscript_heading(ax, f"{title}\nSame participants in both models ($n$ = {n:,})", profile)
+        for offset, (column, _, color) in zip((-0.17, 0.17), series):
+            bars = ax.bar(np.arange(2) + offset, matched[column], width=0.30,
+                          color=color, edgecolor=RETINAL)
+            ax.bar_label(bars, padding=3, fontsize=profile.annotation_font)
+        ax.set_ylim(0, tests + 0.6)
+        ax.set_yticks(range(tests + 1))
+        ax.set_xticks([0, 1], ["Without BMI", "With BMI"])
+        if i == 0:
+            ax.set_ylabel("Associations below threshold (of 7)")
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", color=LIGHT_GRAY)
+        records.append(_record("AB"[i], [source], [header, ax], n=n,
+                               results=matched[fields].to_dict("records")))
+    return fig, records
 
 
 BUILDERS: Mapping[str, Callable[[Profile, Path], tuple[Figure, list[PanelRecord]]]] = {
@@ -2461,6 +2496,7 @@ BUILDERS = {
     "S5": _build_s5,
     "S11": _build_s11,
     "S12": lambda p, o: _build_supplement("S3", p, o),
+    "S13": _build_s13,
 }
 
 
@@ -2654,6 +2690,8 @@ def _number_manifest_check(records: list[PanelRecord], outdir: Path) -> None:
     for record in records:
         source_numbers: list[float] = []
         for source in record.sources:
+            if "01_private" in Path(source.file).parts:
+                continue  # The builder checks predictions against the aggregate metrics.
             frame = _read(outdir, source)
             for column in frame.columns:
                 values = pd.to_numeric(frame[column], errors="coerce").dropna()
@@ -2694,7 +2732,7 @@ def render_figure(figure_id: str, profile: str, outdir: Path) -> list[Path]:
     Parameters
     ----------
     figure_id:
-        ``1`` through ``5`` or ``S1`` through ``S12``.
+        ``1`` through ``5`` or ``S1`` through ``S13``.
     profile:
         ``publication`` or ``slide``.
     outdir:
@@ -2734,13 +2772,14 @@ def render_figure(figure_id: str, profile: str, outdir: Path) -> list[Path]:
             _save(fig, path, prof)
             paths.append(path)
         for record in records:
-            bbox = _group_bbox(fig, record.axes)
             panel_paths = []
-            for suffix in prof.formats:
-                path = outdir / "panels" / profile / f"{stem}{record.panel}.{suffix}"
-                _save(fig, path, prof, bbox)
-                paths.append(path)
-                panel_paths.append(str(path))
+            with _standalone_panel(fig, record.axes) as panel_axes:
+                bbox = _group_bbox(fig, panel_axes)
+                for suffix in prof.formats:
+                    path = outdir / "panels" / profile / f"{stem}{record.panel}.{suffix}"
+                    _save(fig, path, prof, bbox)
+                    paths.append(path)
+                    panel_paths.append(str(path))
             record.output_paths[profile] = panel_paths
         if profile == "publication":
             axis_labels = [ax.get_xlabel() for ax in fig.axes] + [

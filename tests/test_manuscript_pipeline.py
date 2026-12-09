@@ -36,7 +36,10 @@ def test_canonical_renderer_statistics_inventory_is_complete():
     files = {requirement.file for requirement in requirements}
     assert len(files) == len(requirements)
     assert "figure_01_cohort_flow.csv" in files
-    assert "figure_02_three_age_points.parquet" in files
+    assert "../06_symmetric_calibration/01_private/three_clock_crossfitted_calibrated_predictions_private.parquet" in files
+    assert "../06_symmetric_calibration/02_statistics/three_clock_calibration_metrics.csv" in files
+    assert "table_S4_bmi_sensitivity.csv" in files
+    assert CANONICAL_FIGURE_IDS[-1] == "S13"
     assert "restricted_phenotypes/all_restricted_associations.csv" in files
     assert "restricted_phenotypes/figure_S10_restricted_associations.csv" in files
     assert "manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv" in files
@@ -173,6 +176,8 @@ def test_master_databricks_notebook_is_single_complete_entrypoint():
         "06_retinal_epigenetic_2x2_figure_s2_source.py",
         "export_restricted_phenotypes",
         "run_bidirectional_age_prediction",
+        "export_bmi_sensitivity_summary",
+        "10_check_figure5_bmi.py",
         "discover_renderer_statistics",
         "render_all",
         "validate_figure_manifest",
@@ -189,3 +194,59 @@ def test_master_databricks_notebook_is_single_complete_entrypoint():
         "contact_sheet.pdf",
     ):
         assert required in source
+
+
+def test_bmi_summary_uses_the_matched_model_outputs(tmp_path):
+    import pandas as pd
+    import pytest
+
+    private = tmp_path / "baseline_bmi_private.parquet"
+    private.write_bytes(b"test BMI source")
+    source = {"path": str(private), "sha256": manuscript_pipeline_module.sha256_file(private)}
+    main = tmp_path / "main"
+    main.mkdir()
+    bmi = tmp_path / "completed_bmi"
+    bmi.mkdir()
+    (main / "analysis_manifest.json").write_text(json.dumps({
+        "sources": [source], "covariate_terms": ["age_z"],
+    }))
+    (bmi / "bmi_sensitivity_manifest.json").write_text(json.dumps({
+        "bmi_source": str(private), "bmi_source_sha256": source["sha256"],
+    }))
+    for spec, n, successes in [
+        ("full_without_bmi", 1405, (6, 6)),
+        ("matched_without_bmi", 1402, (6, 6)),
+        ("matched_with_bmi", 1402, (4, 0)),
+    ]:
+        stats = bmi / spec / "03_statistics"
+        stats.mkdir(parents=True)
+        terms = ["age_z", "baseline_bmi"] if spec == "matched_with_bmi" else ["age_z"]
+        (stats.parent / "analysis_manifest.json").write_text(json.dumps({
+            "sources": [source], "covariate_terms": terms,
+        }))
+        pd.DataFrame({"stage": ["prevalent"], "common_model_n": [n]}).to_csv(
+            stats / "cohort_flow.csv", index=False,
+        )
+        pd.DataFrame({
+            "stage": ["burden", "burden_complete"], "metric": ["retinal", "retinal"],
+            "n": [n, n - 36], "status": ["ok", "ok"],
+        }).to_csv(stats / "separate_clock_associations.csv", index=False)
+        pd.DataFrame({
+            "stage": ["burden", "burden_complete"], "estimable_associations": [7, 7],
+            "nominal_p_lt_0_05": [successes[0], 2 if spec == "matched_with_bmi" else 6],
+            "global_q_lt_0_05": [successes[1], successes[1]],
+        }).to_csv(stats / "high_level_summary.csv", index=False)
+
+    result = manuscript_pipeline_module.export_bmi_sensitivity_summary(bmi, tmp_path, main)
+    adjusted = result.loc[result.specification.eq("matched_with_bmi")]
+    assert adjusted["n"].tolist() == [1402, 1366]
+    assert adjusted["nominal_p_lt_0_05"].tolist() == [4, 2]
+    assert adjusted["global_q_lt_0_05"].tolist() == [0, 0]
+    assert (tmp_path / "table_S4_bmi_sensitivity.csv").is_file()
+
+    changed_flow = bmi / "matched_with_bmi/03_statistics/cohort_flow.csv"
+    pd.DataFrame({"stage": ["prevalent"], "common_model_n": [1401]}).to_csv(
+        changed_flow, index=False,
+    )
+    with pytest.raises(AssertionError):
+        manuscript_pipeline_module.export_bmi_sensitivity_summary(bmi, tmp_path, main)

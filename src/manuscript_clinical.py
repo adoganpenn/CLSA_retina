@@ -209,11 +209,13 @@ class IndividualClockAnalysis:
         minimum_events=30,
         minimum_n=100,
         minimum_reporting_group_n=10,
+        *, include_bmi=True,
     ):
         self.source, self.out = Path(private_source), Path(output_root)
         self.require_all_released = bool(require_all_released)
         self.minimum_events, self.minimum_n = int(minimum_events), int(minimum_n)
         self.group_n = int(minimum_reporting_group_n)
+        self.include_bmi = include_bmi
         self.sources, self.audit, self.scaling, self.tables = [], [], [], {}
         self.out.mkdir(parents=True, exist_ok=True)
 
@@ -321,7 +323,8 @@ class IndividualClockAnalysis:
             )
             self.covariate_terms.append(f"C({target})")
             self.covariate_columns.append(target)
-        for column in ["bmi", "body_mass_index"]:
+        bmi_candidates = ("bmi", "body_mass_index") if self.include_bmi else ()
+        for column in bmi_candidates:
             if column in d and numeric(d[column]).notna().sum() >= self.minimum_n:
                 d[column] = numeric(d[column])
                 self.covariate_terms.append(column)
@@ -332,7 +335,7 @@ class IndividualClockAnalysis:
                 {
                     "stage": "covariates",
                     "variable": "bmi",
-                    "status": "not_available_or_insufficient_coverage",
+                    "status": "not_available_or_insufficient_coverage" if self.include_bmi else "omitted_by_specification",
                 }
             )
         self.diseases = {}

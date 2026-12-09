@@ -63,6 +63,44 @@ class FigureVolumeExportTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"clipped.*overlaps"):
             renderer.assert_text_fits(self.fig)
 
+    def test_colorbar_overlapping_plot_fails_layout_audit(self):
+        self.fig.set_layout_engine("none")
+        self.fig.add_axes(self.ax.get_position(), label="<colorbar>")
+        with self.assertRaisesRegex(AssertionError, "Axes overlap"):
+            renderer.assert_axes_nonoverlap(self.fig)
+
+    def test_secondary_scale_may_share_only_its_own_plot_area(self):
+        self.fig.set_layout_engine("none")
+        slope_axis = self.ax.twinx()
+        slope_axis._clsa_overlay_parent = self.ax
+        renderer.assert_axes_nonoverlap(self.fig)
+        self.fig.add_axes(self.ax.get_position(), label="<colorbar>")
+        with self.assertRaisesRegex(AssertionError, "Axes overlap"):
+            renderer.assert_axes_nonoverlap(self.fig)
+
+    def test_standalone_panel_keeps_color_scale_and_excludes_neighbor(self):
+        from pypdf import PdfReader
+
+        figure, (left, right) = plt.subplots(1, 2, layout="constrained")
+        self.addCleanup(plt.close, figure)
+        left.set_title("Target panel")
+        right.set_title("Neighbor panel")
+        image = left.imshow([[3, 4], [1, 2]])
+        colorbar = renderer._add_colorbar(figure, image, ax=left, label="Density")
+        figure.canvas.draw()
+        figure.set_layout_engine("none")
+        destination = self.root / "panel.pdf"
+        with renderer._standalone_panel(figure, [left]) as panel_axes:
+            self.assertEqual(panel_axes, [left, colorbar.ax])
+            self.assertFalse(right.get_visible())
+            bbox = renderer._group_bbox(figure, panel_axes)
+            renderer._save(figure, destination, renderer.PROFILES["publication"], bbox)
+        self.assertTrue(right.get_visible())
+        content = PdfReader(destination).pages[0].extract_text()
+        self.assertIn("Target panel", content)
+        self.assertIn("Density", content)
+        self.assertNotIn("Neighbor panel", content)
+
     def test_lzw_tiff_600_dpi_on_forward_only_destination(self):
         destination = self.root / "volume/publication/figure_01.tif"
         path_open = Path.open
