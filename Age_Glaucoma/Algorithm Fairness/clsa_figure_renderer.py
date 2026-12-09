@@ -2809,7 +2809,9 @@ def build_contact_sheet(outdir: Path) -> Path:
     return destination
 
 
-def render_all(outdir: Path) -> pd.DataFrame:
+def render_all(
+    outdir: Path, *, on_render: Callable[[str, str], None] | None = None,
+) -> pd.DataFrame:
     """Render all figures, build the contact sheet, and print the audit table."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -2819,6 +2821,8 @@ def render_all(outdir: Path) -> pd.DataFrame:
     rows = []
     for fid in BUILDERS:
         for profile in ("publication", "slide"):
+            if on_render is not None:
+                on_render(fid, profile)
             render_figure(fid, profile, outdir)
     verify_manifest_against_sources(outdir)
     build_contact_sheet(outdir)

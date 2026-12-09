@@ -188,9 +188,12 @@ def test_master_databricks_notebook_is_single_complete_entrypoint():
         "Figure statistics and provenance",
         "revisions_11_24_26",
         "All manuscript outputs for this revision must be written under",
-        '"stop_on_child_failure",\n        "false",',
-        "checkpoint_stage_records",
-        "pipeline_failure_diagnostic.md",
+        '"stop_on_child_failure"',
+        "continue_on_error=not stop_on_child_failure",
+        "pipeline.PipelineAudit",
+        "audit.failure_path",
+        "figure2_calibration_validation",
+        "on_render",
         "contact_sheet.pdf",
     ):
         assert required in source
@@ -250,3 +253,85 @@ def test_bmi_summary_uses_the_matched_model_outputs(tmp_path):
     )
     with pytest.raises(AssertionError):
         manuscript_pipeline_module.export_bmi_sensitivity_summary(bmi, tmp_path, main)
+
+
+def test_master_audit_captures_original_calibration_failure(tmp_path):
+    from types import SimpleNamespace
+
+    import pytest
+
+    notebook = REPO_ROOT / "notebooks/09_run_complete_manuscript_pipeline.py"
+    source = notebook.read_text(encoding="utf-8").replace(
+        "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26",
+        str(tmp_path),
+    )
+    values = {"repo_root": str(REPO_ROOT), "run_main_analysis": "false"}
+    widgets = SimpleNamespace(text=lambda name, default, _: values.setdefault(name, default), get=values.get)
+    with pytest.raises(FileNotFoundError, match="Three-clock input not found"):
+        exec(compile(source, str(notebook), "exec"), {"dbutils": SimpleNamespace(widgets=widgets)})
+
+    audit_root = tmp_path / "07_complete_manuscript_run/audit"
+    directory, = audit_root.iterdir()
+    failure = (directory / "pipeline_failure_diagnostic.md").read_text()
+    assert "First failed stage: symmetric_three_clock_calibration" in failure
+    assert "08_three_clock_symmetric_calibration.py" in failure
+    assert "FileNotFoundError: Three-clock input not found" in failure
+    audit = json.loads((directory / "run_audit.json").read_text())
+    assert audit["status"] == "failed"
+    assert [(s["stage"], s["status"]) for s in audit["stages"]] == [
+        ("configuration", "completed"),
+        ("main_epigenetics_analysis", "skipped"),
+        ("symmetric_three_clock_calibration", "failed"),
+    ]
+    probe = next(event for event in audit["events"] if event["action"] == "locate_inputs")
+    assert probe["primary_exists"] is False
+    assert probe["fallback_exists"] is False
+    assert probe["retinal_oof_exists"] is False
+
+
+def test_audit_keeps_the_first_failure_and_run_history(tmp_path):
+    import pandas as pd
+    import pytest
+
+    first = manuscript_pipeline_module.PipelineAudit(tmp_path)
+    with first.stage("main", continue_on_error=True):
+        raise RuntimeError("Databricks child failed")
+    with pytest.raises(ValueError, match="metrics disagree"):
+        with first.stage("figure_render"):
+            assert pd.read_csv(first.stage_path).iloc[-1]["status"] == "running"
+            first.event("figure_render", "render_figure", figure="02", profile="publication")
+            raise ValueError("metrics disagree")
+    second = manuscript_pipeline_module.PipelineAudit(tmp_path)
+    second.finish()
+    assert first.directory != second.directory
+    report = first.failure_path.read_text()
+    assert "First failed stage: main" in report
+    assert "Databricks child failed" in report
+    assert "metrics disagree" in report
+    assert not second.failure_path.exists()
+
+
+def test_matched_bmi_burden_report_includes_nonsignificant_estimates(tmp_path):
+    import pandas as pd
+    import pytest
+
+    rows = []
+    for stage, n in (("burden", 1402), ("burden_complete", 1366), ("prevalent", 1400)):
+        row = {"stage": stage, "metric": "retinal"}
+        for spec, ratio, q in (("matched_without_bmi", 1.060, 0.0243),
+                               ("matched_with_bmi", 1.038, 0.115)):
+            values = {"n": n, "status": "ok", "effect_ratio": ratio, "ci_low": 0.998,
+                      "ci_high": 1.103, "p_value": q / 2, "q_global": q}
+            row.update({f"{key}_{spec}": val for key, val in values.items()})
+        rows.append(row)
+    path = tmp_path / "compare_separate_clock_associations.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    report = manuscript_pipeline_module.read_matched_bmi_burden(tmp_path)
+    assert report.stage.tolist() == ["burden", "burden_complete"]
+    assert report.effect_ratio_matched_with_bmi.tolist() == [1.038, 1.038]
+    assert report.q_global_matched_with_bmi.tolist() == [0.115, 0.115]
+
+    rows[0]["n_matched_with_bmi"] = 1401
+    pd.DataFrame(rows).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="sample sizes differ"):
+        manuscript_pipeline_module.read_matched_bmi_burden(tmp_path)

@@ -23,7 +23,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -56,7 +55,18 @@ RETINAL_OOF_DEFAULT = (
 OUTPUT_DEFAULT = EPIGENETICS_ROOT_DEFAULT / "06_symmetric_calibration"
 
 
+parameters = globals().get("calibration_parameters", {})
+
+
+def report_progress(action: str, **facts: object) -> None:
+    callback = globals().get("calibration_audit")
+    if callback is not None:
+        callback(action, **facts)
+
+
 def widget(name: str, default: str, label: str) -> str:
+    if name in parameters:
+        return parameters[name]
     try:
         dbutils.widgets.text(name, default, label)  # noqa: F821
         return dbutils.widgets.get(name).strip()  # noqa: F821
@@ -74,13 +84,19 @@ bootstrap_repetitions = int(widget("bootstrap_repetitions", "2000", "Bootstrap r
 paired_repetitions = int(widget("paired_repetitions", "10000", "Paired sign-flip/bootstrap repetitions"))
 random_seed = int(widget("random_seed", "20261118", "Random seed"))
 minimum_subgroup_n = int(widget("minimum_subgroup_n", "30", "Minimum subgroup n"))
+require_raw_retinal = widget(
+    "require_raw_retinal_oof", "false", "Require raw retinal age",
+).lower() in {"true", "yes", "1"}
 
+fallback = input_path.with_name("patient_three_clock_phenotypes_private.parquet")
+report_progress(
+    "locate_inputs",
+    primary_input=str(input_path), primary_exists=input_path.is_file(),
+    fallback_input=str(fallback), fallback_exists=fallback.is_file(),
+    retinal_oof=str(retinal_oof_path), retinal_oof_exists=retinal_oof_path.is_file(),
+    require_raw=require_raw_retinal,
+)
 if not input_path.is_file():
-    fallback = (
-        EPIGENETICS_ROOT_DEFAULT
-        / "01_private"
-        / "patient_three_clock_phenotypes_private.parquet"
-    )
     if fallback.is_file():
         input_path = fallback
     else:
@@ -95,6 +111,7 @@ if not source_root.is_dir():
 if str(source_root) not in sys.path:
     sys.path.insert(0, str(source_root))
 
+from manuscript_pipeline import sha256_file  # noqa: E402
 import three_clock_calibration as calibration  # noqa: E402
 
 calibration = importlib.reload(calibration)
@@ -134,44 +151,71 @@ def normalize_identifier(series: pd.Series) -> pd.Series:
     return values.str.replace(r"\.0$", "", regex=True)
 
 
+report_progress("read_three_clock_source", path=str(input_path))
+input_sha256 = sha256_file(input_path)
 source = pd.read_parquet(input_path)
 if "participant_id" not in source.columns:
     raise KeyError("Input parquet does not contain participant_id")
 source["participant_id"] = normalize_identifier(source["participant_id"])
 
 raw_retinal_merge_status = "already_present"
-if "retinal_age_raw_oof" not in source.columns:
+retinal_oof_sha256 = None
+raw_candidates = ("retinal_age_raw_oof", "retinal_age_prediction_raw_oof")
+raw = pd.Series(np.nan, index=source.index, dtype=float)
+for column in raw_candidates:
+    if column in source:
+        values = pd.to_numeric(source[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        raw = raw.fillna(values)
+
+raw_in_master = int(raw.notna().sum())
+report_progress(
+    "check_raw_retinal_input",
+    source_rows=len(source), finite_raw_in_master=raw_in_master,
+    raw_columns=[column for column in raw_candidates if column in source],
+)
+if raw.isna().any():
+    raw_retinal_merge_status = "auxiliary_oof_not_found"
     if retinal_oof_path.is_file():
+        report_progress("read_retinal_oof_checkpoint", path=str(retinal_oof_path))
+        retinal_oof_sha256 = sha256_file(retinal_oof_path)
         retinal_oof = pd.read_parquet(retinal_oof_path)
-        if "participant_id" not in retinal_oof.columns:
+        if "participant_id" not in retinal_oof:
             raise KeyError(f"Retinal OOF file lacks participant_id: {retinal_oof_path}")
-        retinal_oof["participant_id"] = normalize_identifier(retinal_oof["participant_id"])
-        if "visit" in retinal_oof.columns:
-            visit = retinal_oof["visit"].astype("string").str.upper().str.strip()
-            retinal_oof = retinal_oof.loc[visit.eq("BL")].copy()
-        raw_candidates = [
-            column
-            for column in ("retinal_age_raw_oof", "retinal_age_prediction_raw_oof")
-            if column in retinal_oof.columns
-        ]
-        if raw_candidates:
-            raw_column = raw_candidates[0]
-            raw_retinal = retinal_oof[["participant_id", raw_column]].rename(
-                columns={raw_column: "retinal_age_raw_oof"}
+        if "visit" in retinal_oof:
+            visits = retinal_oof["visit"].astype("string").str.upper().str.strip()
+            retinal_oof = retinal_oof.loc[visits.eq("BL")]
+        raw_column = next((column for column in raw_candidates if column in retinal_oof), None)
+        raw_retinal_merge_status = "raw_column_absent_in_auxiliary_oof"
+        if raw_column is not None:
+            ids = normalize_identifier(retinal_oof["participant_id"])
+            if ids.duplicated().any():
+                raise ValueError(f"Baseline raw retinal OOF predictions are not participant-unique: {retinal_oof_path}")
+            values = pd.to_numeric(retinal_oof[raw_column], errors="coerce")
+            checkpoint_raw = pd.Series(
+                values.replace([np.inf, -np.inf], np.nan).to_numpy(), index=ids,
             )
-            if raw_retinal["participant_id"].duplicated().any():
-                raise ValueError("Baseline raw retinal OOF predictions are not participant-unique")
-            source = source.merge(
-                raw_retinal,
-                on="participant_id",
-                how="left",
-                validate="one_to_one",
-            )
-            raw_retinal_merge_status = f"merged_from:{retinal_oof_path}"
-        else:
-            raw_retinal_merge_status = "raw_column_absent_in_auxiliary_oof"
-    else:
-        raw_retinal_merge_status = "auxiliary_oof_not_found"
+            recovered = source["participant_id"].map(checkpoint_raw)
+            if (raw.isna() & recovered.notna()).any():
+                raw = raw.fillna(recovered)
+                raw_retinal_merge_status = f"merged_from:{retinal_oof_path}"
+            else:
+                raw_retinal_merge_status = "no_missing_raw_ages_recovered"
+
+report_progress(
+    "raw_retinal_resolution", status=raw_retinal_merge_status,
+    source_rows=len(source), finite_raw=int(raw.notna().sum()),
+    filled_from_checkpoint=int(raw.notna().sum()) - raw_in_master,
+)
+if raw.notna().any():
+    source["retinal_age_raw_oof"] = raw
+else:
+    source = source.drop(columns="retinal_age_raw_oof", errors="ignore")
+    if require_raw_retinal:
+        raise ValueError(
+            f"Figure 2 needs raw baseline retinal OOF ages. No finite raw predictions were found "
+            f"in {input_path} or recovered from {retinal_oof_path} ({raw_retinal_merge_status}). "
+            "Run the updated main epigenetics notebook to refresh the chronological-age checkpoint."
+        )
 
 analysis, cohort_flow = calibration.prepare_three_clock_frame(
     source,
@@ -179,6 +223,12 @@ analysis, cohort_flow = calibration.prepare_three_clock_frame(
     age_column="chronological_age",
     fold_column="cv_fold",
     config=config,
+)
+report_progress(
+    "calibration_cohort_ready",
+    n=len(analysis), folds={
+        str(fold): int(count) for fold, count in analysis["calibration_fold"].value_counts().items()
+    },
 )
 cohort_flow["raw_retinal_merge_status"] = raw_retinal_merge_status
 cohort_flow.to_csv(statistics_root / "three_clock_calibration_cohort_flow.csv", index=False)
@@ -207,6 +257,7 @@ raw_columns = dict(calibration.DEFAULT_CLOCK_COLUMNS)
 calibrated_columns = {}
 fold_audits = []
 for clock, input_column in raw_columns.items():
+    report_progress("fit_held_out_calibration", clock=clock)
     output_column = f"{clock.lower()}_age_calibrated_cf"
     predictions, audit = calibration.cross_fitted_calibrate(
         analysis,
@@ -269,6 +320,8 @@ analysis[private_columns].to_parquet(
 
 # COMMAND ----------
 
+report_progress("estimate_metrics_and_intervals",
+                bootstrap_repetitions=bootstrap_repetitions, paired_repetitions=paired_repetitions)
 raw_metrics = calibration.metric_table(
     analysis,
     raw_columns,
@@ -423,6 +476,7 @@ pd.DataFrame(characteristic_rows).to_csv(
 
 # COMMAND ----------
 
+report_progress("save_calibration_companion_figures", path=str(figure_root))
 colors = {"Retinal": "#2F5597", "Horvath": "#D97706", "Hannum": "#737B8C"}
 
 
@@ -481,7 +535,8 @@ for plot in hexbins:
     plot.set_clim(1, max_density)
 figure.colorbar(hexbins[-1], ax=axes, label="Participants per hexbin")
 save_calibration_figure(figure, "figure_three_clock_symmetric_calibration_scatter")
-plt.show()
+if not parameters:
+    plt.show()
 plt.close(figure)
 
 calibrated_stage = "Symmetric participant-cross-fitted calibration"
@@ -549,7 +604,8 @@ axes[2].set_xticks(
 axes[2].set_title("Residual calibration")
 axes[2].set_ylabel("Calibration slope")
 save_calibration_figure(figure, "figure_three_clock_symmetric_calibration_summary")
-plt.show()
+if not parameters:
+    plt.show()
 plt.close(figure)
 
 # COMMAND ----------
@@ -604,12 +660,13 @@ report_lines.extend(
 report_path = statistics_root / "three_clock_symmetric_calibration_results.md"
 report_path.write_text("\n".join(report_lines), encoding="utf-8")
 
-with input_path.open("rb") as stream:
-    input_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-retinal_oof_sha256 = None
+if input_sha256 != sha256_file(input_path):
+    raise RuntimeError(f"The three-clock source changed during calibration: {input_path}")
 if raw_retinal_merge_status.startswith("merged_from:"):
-    with retinal_oof_path.open("rb") as stream:
-        retinal_oof_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    if retinal_oof_sha256 != sha256_file(retinal_oof_path):
+        raise RuntimeError(f"The raw retinal OOF source changed during calibration: {retinal_oof_path}")
+else:
+    retinal_oof_sha256 = None
 
 manifest = {
     "input_sha256": input_sha256,
@@ -659,4 +716,5 @@ manifest = {
 )
 
 print(report_path.read_text(encoding="utf-8"))
+report_progress("calibration_outputs_written", path=str(output_root))
 print("Completed symmetric calibration analysis:", output_root)

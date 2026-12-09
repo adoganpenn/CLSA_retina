@@ -152,3 +152,100 @@ def test_databricks_notebook_source_parses_and_contains_required_outputs():
         "upstream_training_provenance_is_symmetric",
     ):
         assert required in source
+
+
+def test_manuscript_runs_calibration_in_session_and_recovers_raw_baseline_ages(tmp_path):
+    import runpy
+
+    import matplotlib
+    import pytest
+    from manuscript_pipeline import require_current_three_clock_calibration
+
+    matplotlib.use("Agg")
+    private = tmp_path / "01_private"
+    private.mkdir()
+    input_path = private / "baseline_three_age_master_private.parquet"
+    checkpoint = tmp_path / "retinal_oof.parquet"
+    output = tmp_path / "06_symmetric_calibration"
+
+    source = synthetic_frame()
+    auxiliary = source[["participant_id", "retinal_age_raw_oof"]].rename(
+        columns={"retinal_age_raw_oof": "retinal_age_prediction_raw_oof"}
+    )
+    auxiliary["visit"] = "BL"
+    followup = auxiliary.iloc[:2].assign(visit="F1", retinal_age_prediction_raw_oof=100)
+    pd.concat([followup, auxiliary], ignore_index=True).to_parquet(checkpoint, index=False)
+    source.loc[:1, "retinal_age_raw_oof"] = np.nan
+    source.to_parquet(input_path, index=False)
+
+    overrides = {
+        "repo_root": str(REPO_ROOT),
+        "input_path": str(input_path),
+        "retinal_oof_path": str(checkpoint),
+        "output_root": str(output),
+        "bootstrap_repetitions": "100",
+        "paired_repetitions": "100",
+        "require_raw_retinal_oof": "true",
+    }
+    notebook = REPO_ROOT / "notebooks/08_three_clock_symmetric_calibration.py"
+    runpy.run_path(str(notebook), init_globals={"calibration_parameters": overrides})
+    require_current_three_clock_calibration(output, input_path, checkpoint)
+
+    predictions = pd.read_parquet(
+        output / "01_private/three_clock_crossfitted_calibrated_predictions_private.parquet",
+        columns=["retinal_age_input", "calibration_fold"],
+    )
+    np.testing.assert_allclose(predictions.retinal_age_input, auxiliary.retinal_age_prediction_raw_oof)
+    assert predictions.calibration_fold.nunique() == 5
+    assert len(predictions) == len(source)
+
+    checkpoint.unlink()
+    with pytest.raises(ValueError, match="raw retinal OOF source is missing or changed"):
+        require_current_three_clock_calibration(output, input_path, checkpoint)
+    source.drop(columns="retinal_age_raw_oof").to_parquet(input_path, index=False)
+    with pytest.raises(ValueError, match="No finite raw predictions were found"):
+        runpy.run_path(str(notebook), init_globals={"calibration_parameters": overrides})
+
+
+def test_notebook_09_calibration_only_completes_without_other_models(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    import matplotlib
+    import pytest
+
+    matplotlib.use("Agg")
+    private = tmp_path / "01_private"
+    private.mkdir()
+    synthetic_frame().to_parquet(private / "baseline_three_age_master_private.parquet")
+    notebook = REPO_ROOT / "notebooks/09_run_complete_manuscript_pipeline.py"
+    source = notebook.read_text(encoding="utf-8").replace(
+        "/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset/revisions_11_24_26", str(tmp_path),
+    )
+    settings = {
+        "repo_root": str(REPO_ROOT), "calibration_only": "true", "run_symmetric_calibration": "false",
+        "bootstrap_repetitions": "100", "paired_repetitions": "100",
+    }
+    widgets = SimpleNamespace(
+        text=lambda name, default, _: settings.setdefault(name, default),
+        get=settings.get,
+    )
+
+    class NotebookExited(Exception):
+        pass
+
+    def exit_notebook(message):
+        raise NotebookExited(message)
+
+    fake_dbutils = SimpleNamespace(widgets=widgets, notebook=SimpleNamespace(exit=exit_notebook))
+    with pytest.raises(NotebookExited, match="Figure 2 calibration completed"):
+        exec(compile(source, str(notebook), "exec"), {"dbutils": fake_dbutils})
+
+    audit_path, = (tmp_path / "07_complete_manuscript_run/audit").glob("*/run_audit.json")
+    run = json.loads(audit_path.read_text())
+    stages = {stage["stage"]: stage["status"] for stage in run["stages"]}
+    assert run["status"] == "completed"
+    assert stages["main_epigenetics_analysis"] == "skipped"
+    assert stages["figure2_calibration_validation"] == "completed"
+    assert stages["remaining_manuscript_stages"] == "skipped"
+    assert "manuscript_bmi_sensitivity" not in stages

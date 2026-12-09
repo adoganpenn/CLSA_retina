@@ -13,6 +13,9 @@ import json
 import os
 import re
 import shutil
+import time
+import traceback
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,12 +69,177 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class PipelineAudit:
+    """Checkpoint notebook 09 progress and exceptions in a unique governed directory."""
+
+    def __init__(self, root: Path):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        self.directory = Path(root) / "audit" / stamp
+        print(f"Notebook 09 audit: {self.directory}", flush=True)
+        self.directory.mkdir(parents=True, exist_ok=False)
+        self.stage_path = self.directory / "pipeline_stage_log.csv"
+        self.failure_path = self.directory / "pipeline_failure_diagnostic.md"
+        self.status = "running"
+        self.records: list[StageRecord] = []
+        self.events: list[dict[str, object]] = []
+        self.failures: list[dict[str, str]] = []
+        self.checkpoint()
+
+    def checkpoint(self) -> None:
+        """Use sequential writes and report volume errors without masking the analysis."""
+        fields = ["stage", "status", "started_utc", "finished_utc", "elapsed_seconds", "detail"]
+        try:
+            pd.DataFrame([asdict(r) for r in self.records], columns=fields).to_csv(
+                self.stage_path, index=False,
+            )
+            (self.directory / "run_audit.json").write_text(
+                json.dumps({
+                    "run_id": self.directory.name,
+                    "updated_utc": utc_now(),
+                    "status": self.status,
+                    "stages": [asdict(r) for r in self.records],
+                    "events": self.events,
+                }, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            if self.failures:
+                first = self.failures[0]
+                lines = [
+                    "# Notebook 09 failure diagnostic", "",
+                    f"Run: {self.directory.name}",
+                    f"Run status: {self.status}",
+                    f"First failed stage: {first['stage']}", "",
+                    "See run_audit.json for input checks and attempted notebook paths.", "",
+                ]
+                for failure in self.failures:
+                    lines.extend([
+                        f"## {failure['stage']}", "",
+                        f"{failure['time_utc']} · {failure['type']}", "",
+                    ])
+                    latest = next(
+                        (event for event in reversed(self.events)
+                         if event["stage"] == failure["stage"]),
+                        None,
+                    )
+                    if latest:
+                        step = {key: value for key, value in latest.items() if key != "message"}
+                        lines.extend(["Last recorded step", "", "```json",
+                                      json.dumps(step, indent=2), "```", ""])
+                    lines.extend(["```text", failure["traceback"].rstrip(), "```", ""])
+                self.failure_path.write_text("\n".join(lines), encoding="utf-8")
+        except OSError as error:
+            print(f"Could not save audit files in {self.directory}: {error}", flush=True)
+
+    def event(self, stage: str, action: str, **facts: object) -> None:
+        self.events.append({"time_utc": utc_now(), "stage": stage, "action": action, **facts})
+        self.checkpoint()
+
+    @contextmanager
+    def stage(self, name: str, *, detail: str = "", continue_on_error: bool = False):
+        record = StageRecord(name, "running", utc_now(), "", 0.0, detail)
+        self.records.append(record)
+        start = time.perf_counter()
+        print(f"START {name}" + (f" · {detail}" if detail else ""), flush=True)
+        self.checkpoint()
+        try:
+            yield record
+        except BaseException as error:
+            record.status = "failed"
+            message = str(error)
+            first_line = message.partition("\n")[0][:800]
+            record.detail = f"{type(error).__name__}: {first_line}"
+            self.failures.append({
+                "stage": name,
+                "time_utc": utc_now(),
+                "type": type(error).__name__,
+                "traceback": traceback.format_exc(),
+            })
+            fatal = not continue_on_error or not isinstance(error, Exception)
+            if fatal:
+                self.status = "failed"
+            print(f"FAILED {name} · {record.detail}\nDetails: {self.failure_path}", flush=True)
+            if fatal:
+                raise
+        else:
+            record.status = "completed"
+            print(f"COMPLETE {name}", flush=True)
+        finally:
+            record.finished_utc = utc_now()
+            record.elapsed_seconds = time.perf_counter() - start
+            self.checkpoint()
+
+    def skip(self, name: str, detail: str) -> None:
+        now = utc_now()
+        self.records.append(StageRecord(name, "skipped", now, now, 0.0, detail))
+        self.checkpoint()
+
+    def finish(self) -> None:
+        self.status = "failed" if self.failures else "completed"
+        self.checkpoint()
+
+
 def sha256_file(path: Path, block_size: int = 8 * 1024 * 1024) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while block := stream.read(block_size):
             digest.update(block)
     return digest.hexdigest()
+
+
+def require_current_three_clock_calibration(
+    output_root: Path, primary_input: Path, retinal_oof_path: Path,
+) -> dict[str, object]:
+    """Validate the completed Figure 2 run against its current governed inputs."""
+    manifest_path = output_root / "02_statistics" / "three_clock_calibration_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing calibration manifest: {manifest_path}. Enable run_symmetric_calibration in notebook 09."
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not manifest.get("input_sha256"):
+        raise ValueError(
+            f"Calibration manifest predates input checksums: {manifest_path}. "
+            "Run the updated notebook 09 with run_symmetric_calibration=true."
+        )
+    expected_input = (
+        primary_input if primary_input.is_file()
+        else primary_input.with_name("patient_three_clock_phenotypes_private.parquet")
+    )
+    if not expected_input.is_file():
+        raise FileNotFoundError(f"Missing current three-clock source: {expected_input}")
+    if manifest.get("input_path") != str(expected_input):
+        raise ValueError(
+            f"Calibration used {manifest.get('input_path')!r}; the current source is "
+            f"{expected_input}. Enable run_symmetric_calibration in notebook 09."
+        )
+    if manifest["input_sha256"] != sha256_file(expected_input):
+        raise ValueError(
+            f"The three-clock source changed after calibration: {expected_input}. "
+            "Enable run_symmetric_calibration in notebook 09."
+        )
+    if manifest.get("retinal_input_is_raw_oof") is not True:
+        raise ValueError(
+            "Calibration used a previously calibrated retinal-age input "
+            f"({manifest.get('retinal_raw_merge_status', 'raw OOF provenance unavailable')}). "
+            f"Figure 2 requires raw baseline predictions in {expected_input} or {retinal_oof_path}."
+        )
+    if (
+        manifest.get("calibration_cross_fitted") is not True
+        or manifest.get("shared_folds_across_clocks") is not True
+        or manifest.get("folds") != 5
+    ):
+        raise ValueError("Figure 2 requires five common held-out calibration folds for all three clocks.")
+    if str(manifest.get("retinal_raw_merge_status", "")).startswith("merged_from:"):
+        if (
+            manifest.get("retinal_oof_path") != str(retinal_oof_path)
+            or not retinal_oof_path.is_file()
+            or manifest.get("retinal_oof_sha256") != sha256_file(retinal_oof_path)
+        ):
+            raise ValueError(
+                f"The raw retinal OOF source is missing or changed: {retinal_oof_path}. "
+                "Enable run_symmetric_calibration in notebook 09."
+            )
+    return manifest
 
 
 def discover_renderer_statistics(renderer_path: Path) -> list[StatisticRequirement]:
@@ -284,6 +452,21 @@ def export_bmi_sensitivity_summary(
         result.to_csv(local, index=False)
         shutil.copyfile(local, destination)
     return result
+
+
+def read_matched_bmi_burden(run_root: Path) -> pd.DataFrame:
+    """Read paired count ratios, intervals, and q values for all clock measures."""
+    comparison = Path(run_root) / "compare_separate_clock_associations.csv"
+    specs = ("matched_without_bmi", "matched_with_bmi")
+    estimates = ("n", "status", "effect_ratio", "ci_low", "ci_high", "p_value", "q_global")
+    fields = ["stage", "metric", *(f"{name}_{spec}" for spec in specs for name in estimates)]
+    frame = pd.read_csv(comparison, usecols=fields)
+    burden = frame.loc[frame.stage.isin(["burden", "burden_complete"]), fields]
+    if set(burden.stage) != {"burden", "burden_complete"}:
+        raise ValueError(f"Both disease-burden specifications are required in {comparison}")
+    if not burden.n_matched_without_bmi.eq(burden.n_matched_with_bmi).all():
+        raise ValueError(f"Matched BMI disease-burden sample sizes differ in {comparison}")
+    return burden.sort_values(["stage", "metric"], kind="stable").reset_index(drop=True)
 
 
 def canonical_slide_previews(figure_root: Path) -> list[Path]:
