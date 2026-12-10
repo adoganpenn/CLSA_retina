@@ -993,12 +993,11 @@ def _phenotype_panels(
             legend.set_axis_off()
         if not significant_only:
             title = {"A": "Retinal acceleration", "B": "Mean DNAm"}[letter]
+        elif profile.name == "slide":
+            title = title.replace(" ", "\n")
         ax.set_title(title, loc="left", pad=8)
         _panel_letter(ax, letter, profile)
-        ax.set_xlabel(
-            "Incremental variance explained, ΔR² (%)"
-            if significant_only and profile.name == "publication" else "ΔR² (%)"
-        )
+        ax.set_xlabel("ΔR² (%)")
         ax.set_xlim(0, maximum * 119)
         ax.set_axisbelow(True)
         ax.grid(axis="x", color=LIGHT_GRAY, linewidth=0.6)
@@ -1389,7 +1388,7 @@ def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         ax.legend(
             handles, [item[0] for item in metrics.values()], loc="lower center",
             bbox_to_anchor=(0.5, 1.01), ncols=3, frameon=False,
-            fontsize=profile.tick_font, columnspacing=1, handletextpad=0.3,
+            fontsize=profile.tick_font, columnspacing=0.7, handlelength=0.8, handletextpad=0.3,
         )
         ax.set_title(ax.get_title(), pad=30 if profile.name == "publication" else 42)
         records.append(_record(letter, [clinical_src, flow_src], [ax], n=int(work.n.min()),
@@ -1532,7 +1531,7 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         scatter_ax.set_aspect("equal", adjustable="box")
         scatter_ax.set_xlabel("Observed age (years)")
         scatter_ax.set_ylabel(
-            "Predicted age (years)"
+            "Predicted age\n(years)"
             if profile.name == "slide" and index == 0
             else ""
             if profile.name == "slide"
@@ -1582,7 +1581,7 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         if index == 0:
             panel_a = _panel_letter(scatter_ax, "A", profile)
             if profile.name == "slide":
-                panel_a.set_position((-0.30, 1.06))
+                panel_a.set_position((-0.30, 1.12))
     high = max(float(hb.get_array().max()) for hb in hexbins)
     for hb in hexbins:
         hb.set_clim(1, high)
@@ -1603,7 +1602,10 @@ def _build_s1(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     bottom_axes[1].axhline(0, linestyle="--", color=RETINAL, linewidth=0.6)
     bottom_axes[1].set(xlabel="Mean age in bin (years)", ylabel="Mean error (years)")
     slope_axis.set_ylabel("Calibration slope")
-    bottom_axes[1].set_title("Age-bin calibration", fontweight="bold", pad=20)
+    bottom_axes[1].set_title(
+        "Age-bin calibration", fontweight="bold",
+        pad=32 if profile.name == "slide" else 20,
+    )
     bottom_axes[1].legend(
         handles=[mean_line, slope_line], frameon=False, loc="lower center",
         bbox_to_anchor=(0.5, 1.01), ncols=2, fontsize=profile.annotation_font,
@@ -1950,16 +1952,9 @@ def _build_supplement(
         elif fid == "S4" and idx == 0:
             work = frame.copy()
             component_labels = {
-                "Shared aging": "Shared aging",
-                "Retinal vs epigenetic": "Retinal vs epigenetic",
-                "Horvath vs Hannum": "Horvath vs Hannum",
+                "Retinal vs epigenetic": "Retinal vs\nDNAm",
+                "Horvath vs Hannum": "Horvath vs\nHannum",
             }
-            if profile.name == "slide":
-                component_labels = {
-                    "Shared aging": "Shared aging",
-                    "Retinal vs epigenetic": "Retinal vs\nDNAm",
-                    "Horvath vs Hannum": "Horvath vs\nHannum",
-                }
             x = np.arange(len(work))
             width = 0.24
             for offset, column, label, color in (
@@ -1974,8 +1969,6 @@ def _build_supplement(
                 work["component_role"]
                 .map(component_labels)
                 .fillna(work["component_role"]),
-                rotation=22 if profile.name == "publication" else 0,
-                ha="right" if profile.name == "publication" else "center",
             )
             ax.set_ylabel("PCA loading")
             ax.legend(frameon=False, loc="upper right")
@@ -1988,7 +1981,10 @@ def _build_supplement(
             ax.set_xlim(0, work.participants.max() * 1.14)
             ax.set_yticks(y, work["three_clock_profile"].astype(str))
             ax.set_xlabel("Participants")
-            _manuscript_heading(ax, "Three-clock acceleration profiles", profile)
+            _manuscript_heading(
+                ax, "Three-clock\nacceleration profiles" if profile.name == "slide"
+                else "Three-clock acceleration profiles", profile,
+            )
         elif fid == "S5":
             work = frame.loc[
                 frame.get("manuscript_eligible", True).astype(bool)
@@ -2366,7 +2362,8 @@ def _build_manuscript_s2(
     ax_a.set(xlabel="Mean inter-eye age (years)\n"
              f"$n$ = {fmt(agreement.n_paired_participants, 'n')}; bias = {fmt(mean, 'years')} y\n"
              f"95% limits: {fmt(mean-spread, 'years')} to {fmt(mean+spread, 'years')} y",
-             ylabel="Right − left age (years)")
+             ylabel="Right − left age\n(years)" if profile.name == "slide"
+             else "Right − left age (years)")
     ax_a.xaxis.label.set_size(profile.annotation_font)
     x, y = longitudinal.retinal_acceleration_bl, longitudinal.retinal_acceleration_f1
     b = ax_b.hexbin(x, y, gridsize=35, mincnt=1, cmap="viridis", rasterized=True)
@@ -2467,7 +2464,7 @@ def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
 
         ax = fig.add_subplot(grid[1, i])
         _panel_letter(ax, "AB"[i], profile).set_position((-0.09, 1.01))
-        _manuscript_heading(ax, f"{title}\nSame participants in both models ($n$ = {n:,})", profile)
+        _manuscript_heading(ax, f"{title}\nMatched sample ($n$ = {n:,})", profile)
         for offset, (column, _, color) in zip((-0.17, 0.17), series):
             bars = ax.bar(np.arange(2) + offset, matched[column], width=0.30,
                           color=color, edgecolor=RETINAL)

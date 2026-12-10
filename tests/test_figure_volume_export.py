@@ -138,6 +138,36 @@ class FigureVolumeExportTests(unittest.TestCase):
                     self.assertEqual(len(title_boxes), 6)
                     self.assertTrue(all(box.x0 > label_box.x1 for box in title_boxes))
 
+    def test_figure_03_phenotype_labels_fit_with_fallback_font(self):
+        traits = [
+            ("z_retinal_acceleration", "cataracts", "Ever had cataracts", "Ocular history"),
+            ("z_retinal_acceleration", "balance", "Best standing-balance time", "Physical measurement or test"),
+            ("z_retinal_acceleration", "GS_EXAM_MAX_COM", "Maximum grip strength across trials",
+             "Physical measurement or test"),
+            ("z_retinal_acceleration", "red_cells", "Red blood cell count", "Laboratory"),
+            ("z_epigenetic_mean_acceleration", "INT_FRQWBSTS_MCQ", "Website-access frequency", "Internet use"),
+            ("z_epigenetic_mean_acceleration", "meals", "Help with meal preparation", "ADL and function"),
+        ]
+        frame = pd.DataFrame(traits, columns=["outcome", "variable", "construct", "domain"])
+        frame = frame.assign(
+            incremental_r2=np.linspace(0.0495, 0.0088, len(frame)),
+            status="Eligible", standardized_coefficient=np.nan,
+            significant_original_fdr=True, fdr_q_global=0.01, n=1406,
+        )
+        with (
+            patch.object(renderer, "_read", return_value=frame),
+            patch.object(renderer, "resolve_font", return_value="DejaVu Sans"),
+        ):
+            for name, profile in renderer.PROFILES.items():
+                with self.subTest(profile=name), mpl.rc_context(renderer._style(profile)):
+                    fig, panels = renderer._build_03(profile, self.root)
+                    self.addCleanup(plt.close, fig)
+                    renderer.assert_text_legible(fig, name)
+                    fig.set_layout_engine("none")
+                    renderer.assert_axes_nonoverlap(fig)
+                    renderer.assert_text_fits(fig)
+                    self.assertEqual([panel.axes[0].get_xlabel() for panel in panels], ["ΔR² (%)"] * 2)
+
     def test_standalone_panel_keeps_color_scale_and_excludes_neighbor(self):
         from pypdf import PdfReader
 
