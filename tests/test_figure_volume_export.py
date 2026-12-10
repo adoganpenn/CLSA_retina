@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +79,64 @@ class FigureVolumeExportTests(unittest.TestCase):
         self.fig.add_axes(self.ax.get_position(), label="<colorbar>")
         with self.assertRaisesRegex(AssertionError, "Axes overlap"):
             renderer.assert_axes_nonoverlap(self.fig)
+
+    def test_figure_02_shared_age_label_clears_metric_titles(self):
+        observed = np.linspace(42, 88, 60)
+        centered = observed - observed.mean()
+        variance = centered @ centered
+        points = pd.DataFrame({"chronological_age": observed})
+        rows = []
+        for phase, stage in enumerate((
+            "As observed before symmetric calibration",
+            "Symmetric participant-cross-fitted calibration",
+        )):
+            for idx, clock in enumerate(("Retinal", "Horvath", "Hannum")):
+                column = f"{clock}_{phase}"
+                estimated = 61 + (0.70 - 0.02 * phase) * centered
+                estimated = estimated + np.sin(observed) * (3 + idx)
+                points[column] = estimated
+                residual = estimated - observed
+                rows.append({
+                    "stage": stage, "clock": clock, "prediction_column": column,
+                    "n": len(observed), "mae": np.abs(residual).mean(),
+                    "predictive_r2": 1 - residual @ residual / variance,
+                    "calibration_slope": centered @ estimated / variance,
+                })
+        frames = {
+            "three_clock_crossfitted_calibrated_predictions_private.parquet": points,
+            "three_clock_calibration_metrics.csv": pd.DataFrame(rows),
+            "figure_02_acceleration_correlation_forest.csv": pd.DataFrame({
+                "measure": ["epigenetic_age_acceleration_difference",
+                            "epigenetic_age_acceleration_residual", "epigenetic_ieaa",
+                            "epigenetic_eeaa"],
+                "label": ["Released age-acceleration difference",
+                          "Released age-acceleration residual", "IEAA", "EEAA"],
+                "n": len(observed), "pearson_r": 0.01,
+                "pearson_ci_low": -0.04, "pearson_ci_high": 0.06, "pearson_fdr_q": 0.96,
+            }),
+        }
+        with patch.object(renderer, "_read", side_effect=lambda _, src, cols: frames[Path(src.file).name]):
+            for name, profile in renderer.PROFILES.items():
+                with self.subTest(profile=name), mpl.rc_context(renderer._style(profile)):
+                    fig, panels = renderer._build_02(profile, self.root)
+                    self.addCleanup(plt.close, fig)
+                    renderer.assert_text_legible(fig, name)
+                    fig.set_layout_engine("none")
+                    renderer.assert_axes_nonoverlap(fig)
+                    renderer.assert_text_fits(fig)
+                    shared, = [
+                        (axis, text) for axis in panels[0].axes for text in axis.texts
+                        if text.get_text() == "Estimated age (years)"
+                    ]
+                    label_axis, label = shared
+                    self.assertFalse(label_axis.axison)
+                    label_box = label.get_window_extent(fig.canvas.get_renderer())
+                    title_boxes = [
+                        axis.title.get_window_extent(fig.canvas.get_renderer())
+                        for axis in panels[0].axes if axis.get_title()
+                    ]
+                    self.assertEqual(len(title_boxes), 6)
+                    self.assertTrue(all(box.x0 > label_box.x1 for box in title_boxes))
 
     def test_standalone_panel_keeps_color_scale_and_excludes_neighbor(self):
         from pypdf import PdfReader

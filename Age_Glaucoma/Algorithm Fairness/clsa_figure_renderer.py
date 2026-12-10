@@ -826,7 +826,7 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     fig = _figure(profile, 185, 6.0)
     outer = fig.add_gridspec(2, 1, height_ratios=[2.95, 1])
     matrix = outer[0].subgridspec(
-        3, 4, height_ratios=[0.15, 1, 1], width_ratios=[1, 1, 1, 0.055],
+        3, 5, height_ratios=[0.15, 1, 1], width_ratios=[0.085, 1, 1, 1, 0.055],
     )
     heading = fig.add_subplot(matrix[0, :])
     heading.set_axis_off()
@@ -839,13 +839,21 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     )
     # Reuse the age range and hexbin resolution of the calibration notebook.
     limits = (float(points.min().min()), float(points.max().max()))
-    density_axis = fig.add_subplot(matrix[1:, 3])
+    # Reserve a column for the shared label so square hexbins and multiline
+    # titles cannot compete with a rotated label when the plot area shrinks.
+    y_label_axis = fig.add_subplot(matrix[1:, 0])
+    y_label_axis.set_axis_off()
+    y_label_axis.text(
+        0.5, 0.5, "Estimated age (years)", transform=y_label_axis.transAxes,
+        rotation=90, ha="center", va="center", fontsize=profile.axis_font,
+    )
+    density_axis = fig.add_subplot(matrix[1:, -1])
     axes = []
     density_artists = []
     a_stats = []
     for row_idx, (stage, heading_text) in enumerate(stages):
         for col_idx, clock in enumerate(clocks):
-            ax = fig.add_subplot(matrix[row_idx + 1, col_idx])
+            ax = fig.add_subplot(matrix[row_idx + 1, col_idx + 1])
             row = _row(metrics, metrics.stage.eq(stage) & metrics.clock.eq(clock),
                        metric_source, f"{stage}: {clock}")
             estimated = points[row.prediction_column].to_numpy(dtype=float)
@@ -860,7 +868,7 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
                 _density_scatter(
                     fig, ax, observed, estimated, profile,
                     "Chronological age (years)" if row_idx == 1 and col_idx == 1 else "",
-                    "Estimated age (years)" if col_idx == 0 else "",
+                    "",
                     limits, shared_bins=True, gridsize=38,
                 )
             )
@@ -915,7 +923,7 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
         _record(
             "A",
             [point_source, metric_source],
-            [heading, *axes],
+            [heading, y_label_axis, *axes],
             n=len(points),
             comparisons=a_stats,
         ),
