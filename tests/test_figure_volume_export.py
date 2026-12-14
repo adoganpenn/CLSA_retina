@@ -105,7 +105,7 @@ class FigureVolumeExportTests(unittest.TestCase):
         frames = {
             "three_clock_crossfitted_calibrated_predictions_private.parquet": points,
             "three_clock_calibration_metrics.csv": pd.DataFrame(rows),
-            "figure_02_acceleration_correlation_forest.csv": pd.DataFrame({
+            "figure_released_acceleration_correlations.csv": pd.DataFrame({
                 "measure": ["epigenetic_age_acceleration_difference",
                             "epigenetic_age_acceleration_residual", "epigenetic_ieaa",
                             "epigenetic_eeaa"],

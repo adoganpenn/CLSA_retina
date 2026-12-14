@@ -103,8 +103,11 @@ with audit.stage("configuration"):
     run_figure5_analysis = as_bool(
         widget("run_figure5_analysis", "true", "Fit manuscript Figure 5 models")
     )
+    run_disease_prediction = as_bool(
+        widget("run_disease_prediction", "true", "Fit held-out baseline disease prediction")
+    )
     run_bmi_sensitivity = as_bool(
-        widget("run_bmi_sensitivity", "true", "Fit matched BMI sensitivity models")
+        widget("run_bmi_sensitivity", "true", "Fit matched categorical BMI models")
     )
     render_canonical_figures = as_bool(
         widget("render_canonical_figures", "true", "Render all canonical figures")
@@ -145,6 +148,7 @@ with audit.stage("configuration"):
         "run_symmetric_calibration": run_symmetric_calibration,
         "run_pairwise_concordance": run_pairwise_concordance,
         "run_figure5_analysis": run_figure5_analysis,
+        "run_disease_prediction": run_disease_prediction,
         "run_bmi_sensitivity": run_bmi_sensitivity,
         "render_canonical_figures": render_canonical_figures,
         "show_figures_inline": show_figures_inline,
@@ -318,6 +322,20 @@ with audit.stage("restricted_phenotype_tables"):
 
     export_restricted_phenotypes(statistics_root)
 
+with audit.stage("released_acceleration_correlations"):
+    from manuscript_clinical import fdr, write_csv
+
+    correlations = pd.read_csv(statistics_root / "figure_02_acceleration_correlation_forest.csv")
+    correlations = correlations.loc[correlations["measure"].isin([
+        "epigenetic_age_acceleration_residual", "epigenetic_ieaa", "epigenetic_eeaa",
+    ])].copy()
+    if len(correlations) != 3 or correlations.measure.nunique() != 3:
+        raise ValueError("Expected one correlation for each retained released DNAm definition.")
+    correlations = fdr(correlations, [], p_column="pearson_p", q_column="pearson_fdr_q")
+    correlations = fdr(correlations, [], p_column="spearman_p", q_column="spearman_fdr_q")
+    correlations["fdr_q_global"] = correlations["pearson_fdr_q"]
+    write_csv(correlations, statistics_root / "figure_released_acceleration_correlations.csv")
+
 
 figure5_root = statistics_root / "manuscript_figure5"
 
@@ -339,7 +357,11 @@ with audit.stage("manuscript_figure5_analyses", detail="refit" if run_figure5_an
         prediction_path = figure5_root / "bidirectional_prediction_manifest.json"
         if not clinical_path.is_file() or not prediction_path.is_file():
             raise FileNotFoundError("Figure 5 manifests are missing. Set run_figure5_analysis=true.")
+        from manuscript_clinical import VERSION as CLINICAL_VERSION
+
         clinical_manifest = json.loads(clinical_path.read_text(encoding="utf-8"))
+        if clinical_manifest.get("analysis_version") != CLINICAL_VERSION:
+            raise ValueError("Refit the association models with run_figure5_analysis=true.")
         prediction_manifest = json.loads(prediction_path.read_text(encoding="utf-8"))
         clinical_hashes = {
             Path(source["path"]).name: source["sha256"] for source in clinical_manifest["sources"]
@@ -351,6 +373,34 @@ with audit.stage("manuscript_figure5_analyses", detail="refit" if run_figure5_an
             or clinical_hashes.get(visit_parquet.name) != pipeline.sha256_file(visit_parquet)
         ):
             raise ValueError("Figure 5 tables are from different inputs. Set run_figure5_analysis=true.")
+
+with audit.stage("baseline_disease_prediction",
+                 detail="refit" if run_disease_prediction else "verify saved models"):
+    from manuscript_disease_prediction import (
+        METRICS_FILE, PREDICTION_DIR, read_current_disease_prediction, run_disease_prediction as fit_prediction,
+    )
+    from three_clock_calibration import CalibrationConfig
+
+    disease_prediction_root = statistics_root / PREDICTION_DIR
+    clock_input = (
+        symmetric_root / "01_private" / "three_clock_crossfitted_calibrated_predictions_private.parquet"
+    )
+    calibrator = calibration_manifest["calibrator"]
+    config = CalibrationConfig(
+        n_splits=calibration_manifest["folds"], n_knots=calibrator["spline_knots"],
+        degree=calibrator["spline_degree"], ridge_alpha=calibrator["ridge_alpha"], seed=random_seed,
+    )
+    runner = fit_prediction if run_disease_prediction else read_current_disease_prediction
+    disease_metrics = runner(
+        phenotype_parquet, clock_input, disease_prediction_root,
+        config=config, repetitions=bootstrap_repetitions, seed=random_seed,
+    )
+    audit.event("baseline_disease_prediction", "statistics",
+                path=str(disease_prediction_root / METRICS_FILE), rows=len(disease_metrics))
+    print(disease_metrics.loc[disease_metrics.stage.eq("burden"), [
+        "model", "n", "score", "ci_low", "ci_high", "benefit_vs_chronological_age", "q_global",
+    ]].round(4).to_string(index=False))
+
 
 def build_bmi_sensitivity_statistics():
     notebook = repo_root / "notebooks" / "10_check_figure5_bmi.py"
@@ -372,7 +422,9 @@ def build_bmi_sensitivity_statistics():
     display_columns = ["stage", "metric", "n_matched_with_bmi"]
     for specification in ("matched_without_bmi", "matched_with_bmi"):
         display_columns.extend(f"{column}_{specification}" for column in ("effect_ratio", "q_global"))
-    print("Matched disease-burden estimates per SD of age acceleration")
+    if not run_bmi_sensitivity:
+        print(pd.read_csv(bmi_run / "bmi_category_counts.csv").to_string(index=False))
+    print("Matched disease-burden estimates per SD of age acceleration, with and without BMI category")
     print(burden[display_columns].round(4).to_string(index=False))
     print(f"Matched estimates with 95% CIs and raw p values: {audit_path}")
 
@@ -444,6 +496,11 @@ with audit.stage("figure_output_validation"):
 # COMMAND ----------
 
 with audit.stage("catalog_and_run_reports"):
+    import clsa_figure_renderer
+
+    main_figure_pdf = clsa_figure_renderer.build_contact_sheet(
+        figure_root, pipeline.MAIN_FIGURE_IDS, "main_manuscript_figures.pdf",
+    )
     statistics_catalog = pipeline.catalog_files(
         [
             ("main_statistics", statistics_root),
@@ -462,6 +519,15 @@ with audit.stage("catalog_and_run_reports"):
     )
     figure_file_catalog.to_csv(run_root / "complete_figure_file_catalog.csv", index=False)
 
+    manuscript_figure_order = pd.DataFrame([
+        {"section": section, "manuscript_label": pipeline.MANUSCRIPT_FIGURE_LABELS[fid],
+         "figure_id": fid, "publication_file": f"publication/figure_{fid}.pdf"}
+        for section, ids in (("Main", pipeline.MAIN_FIGURE_IDS),
+                             ("Supplement", pipeline.SUPPLEMENT_FIGURE_IDS))
+        for fid in ids
+    ])
+    manuscript_figure_order_path = run_root / "manuscript_figure_order.csv"
+    manuscript_figure_order.to_csv(manuscript_figure_order_path, index=False)
     run_log_path = audit.stage_path
 
     report_lines = [
@@ -513,6 +579,7 @@ if build_results_bundle:
             for name in (
                 "figure_manifest.json",
                 "contact_sheet.pdf",
+                main_figure_pdf.name,
                 "table_S2_pairwise_concordance.pdf",
                 "table_S2_pairwise_concordance.png",
             )
@@ -533,6 +600,7 @@ if build_results_bundle:
             ],
             extra_files=[
                 run_log_path,
+                manuscript_figure_order_path,
                 run_report_path,
                 manifest_path,
                 run_root / "canonical_statistics_input_audit.csv",
@@ -559,9 +627,14 @@ with audit.stage("notebook_previews"):
     if show_figures_inline:
         from IPython.display import Image, Markdown, display as ipython_display
 
-        for path in pipeline.canonical_slide_previews(figure_root):
+        order = (*pipeline.MAIN_FIGURE_IDS, *pipeline.SUPPLEMENT_FIGURE_IDS)
+        for path in pipeline.canonical_slide_previews(figure_root, order):
             figure_id = path.stem.replace("figure_", "")
-            ipython_display(Markdown(f"## Figure {figure_id}"))
+            if figure_id == order[0]:
+                ipython_display(Markdown("# Main manuscript figures"))
+            if figure_id == pipeline.SUPPLEMENT_FIGURE_IDS[0]:
+                ipython_display(Markdown("# Supplementary figures"))
+            ipython_display(Markdown(f"## {pipeline.MANUSCRIPT_FIGURE_LABELS[figure_id]}"))
             ipython_display(Image(data=path.read_bytes(), width=1100))
             associated = figure_catalog.loc[
                 figure_catalog["figure_id"].astype(str).eq(figure_id),
@@ -606,6 +679,7 @@ with audit.stage("notebook_previews"):
         for path in (
             statistics_root / "table_S2_retinal_individual_clock_association.csv",
             statistics_root / "table_S4_bmi_sensitivity.csv",
+            disease_prediction_root / METRICS_FILE,
             symmetric_root / "02_statistics" / "three_clock_calibration_metrics.csv",
             symmetric_root / "02_statistics" / "three_clock_paired_performance_comparisons.csv",
         ):
@@ -615,6 +689,7 @@ with audit.stage("notebook_previews"):
 
 audit.finish()
 print(run_report_path.read_text(encoding="utf-8"))
+print("Main manuscript figures:", main_figure_pdf)
 print("Canonical contact sheet:", figure_root / "contact_sheet.pdf")
 print("Pipeline manifest:", manifest_path)
 failed_stages = [record.stage for record in stage_records if record.status == "failed"]

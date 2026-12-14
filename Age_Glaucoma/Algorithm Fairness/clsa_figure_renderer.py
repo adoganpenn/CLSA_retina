@@ -793,7 +793,7 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     metric_source = Source(
         "../06_symmetric_calibration/02_statistics/three_clock_calibration_metrics.csv", 8
     )
-    corr_source = Source("figure_02_acceleration_correlation_forest.csv", 21)
+    corr_source = Source("figure_released_acceleration_correlations.csv", 21)
     metrics = _read(outdir, metric_source, [
         "stage", "clock", "prediction_column", "n", "mae", "predictive_r2", "calibration_slope",
     ])
@@ -889,7 +889,6 @@ def _build_02(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
                   label="Participants per hexbin")
     axf = fig.add_subplot(outer[1])
     order = [
-        "epigenetic_age_acceleration_difference",
         "epigenetic_age_acceleration_residual",
         "epigenetic_ieaa",
         "epigenetic_eeaa",
@@ -1040,7 +1039,7 @@ def _phenotype_panels(
 
 
 def _build_03(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
-    return _phenotype_panels(profile, outdir, significant_only=True)
+    return _phenotype_panels(profile, outdir, significant_only=False)
 
 
 def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
@@ -1270,129 +1269,105 @@ def _build_04(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]
     ]
 
 
+def _cross_clock_increment(ax, frame, labels, profile):
+    y = np.arange(len(frame))
+    point = 100 * frame.delta_r2_beyond_age
+    ax.axvline(0, linestyle="--", color=REFERENCE, linewidth=0.75)
+    ax.hlines(y, 100 * frame.delta_r2_ci_low, 100 * frame.delta_r2_ci_high, color=RETINAL)
+    ax.plot(point, y, "o", color=RETINAL, markersize=3.5)
+    ax.set_yticks(y, labels)
+    ax.set_ylim(len(frame) - 0.5, -0.5)
+    ax.set_xlabel("ΔR² (percentage points; 95% CI)")
+
+
 def _build_05(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
-    prediction_src = Source("manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv", 5)
-    clinical_src = Source("manuscript_figure5/03_statistics/separate_clock_associations.csv", 5)
-    flow_src = Source("manuscript_figure5/03_statistics/cohort_flow.csv", 5)
-    flow = _read(outdir, flow_src, ["stage", "outcome", "events"])
-    prediction = _read(outdir, prediction_src, [
-        "direction_label", "n", "delta_r2_beyond_age", "delta_r2_ci_low", "delta_r2_ci_high",
-    ])
-    clinical = _read(outdir, clinical_src, [
-        "stage", "status", "metric", "outcome_label", "n", "events",
-        "effect_ratio", "ci_low", "ci_high", "q_global", "outcome",
-    ])
-    metrics = {
-        "retinal": ("Retinal", RETINAL, "o"),
-        "horvath": ("Horvath", EPIGENETIC, "s"),
-        "hannum": ("Hannum", "#007A62", "^"),
-        "ieaa": ("IEAA", "#92468D", "D"),
-        "eeaa": ("EEAA", "#376987", "v"),
-    }
-    supported = clinical.loc[clinical.status.eq("ok") & clinical.metric.isin(metrics)].copy()
-    fig = _figure(profile, 173, 6.0)
-    grid = fig.add_gridspec(2, 2, height_ratios=[0.85, 1.65], wspace=0.10)
-    ax_a, ax_b = fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[0, 1])
-    ax_c, ax_d = fig.add_subplot(grid[1, 0]), fig.add_subplot(grid[1, 1])
-    for ax, letter, label in zip(
-        [ax_a, ax_b, ax_c, ax_d], "ABCD",
-        ["Bidirectional Prediction Beyond Chronological Age", "Disease Burden by Acceleration Measure",
-         "Disease Prevalence by Biomarker", "Disease Incidence by Biomarker"],
-    ):
-        _panel_letter(ax, letter, profile)
-        if ax in (ax_a, ax_b):
-            label = label.replace(" Beyond ", "\nBeyond ").replace(" by ", "\nby ")
-        if profile.name == "slide" and ax in (ax_c, ax_d):
-            label = label.split(" by ")[0]
-        _manuscript_heading(ax, label, profile, serif=True)
-    ax_a.axvline(0, linestyle="--", color=REFERENCE, linewidth=0.75)
-    prediction_labels = prediction.direction_label.str.replace("Both DNAm ages", "Both DNAm", regex=False)
-    for position, row in enumerate(prediction.itertuples()):
-        color = RETINAL if row.direction_label.startswith("Retinal") else EPIGENETIC
-        ax_a.errorbar(
-            100 * row.delta_r2_beyond_age, position,
-            xerr=[[100 * (row.delta_r2_beyond_age - row.delta_r2_ci_low)],
-                  [100 * (row.delta_r2_ci_high - row.delta_r2_beyond_age)]],
-            fmt="o", color=color, capsize=2,
-        )
-    ax_a.set_yticks(range(len(prediction_labels)), prediction_labels)
-    ax_a.set_ylim(len(prediction_labels) - 0.5, -0.5)
-    extent = max(abs(prediction.delta_r2_ci_low).max(), abs(prediction.delta_r2_ci_high).max()) * 115
-    ax_a.set(xlim=(-extent, extent), xlabel="ΔR² (percentage points; 95% CI)")
-    burden = supported.loc[supported.stage.eq("burden")].set_index("metric").reindex(metrics)
-    if burden.effect_ratio.isna().any():
-        raise MissingFigureInput("Figure 5B requires all five displayed disease-burden estimates")
-    ax_b.axvline(1, linestyle="--", color=NULL)
-    for y, (key, (label, color, marker)) in enumerate(metrics.items()):
-        row = burden.loc[key]
-        ax_b.errorbar(row.effect_ratio, y, xerr=[[row.effect_ratio - row.ci_low],
-                      [row.ci_high - row.effect_ratio]], fmt=marker, ms=3.5,
-                      color=color, capsize=2, mfc=color if row.q_global < 0.05 else WHITE)
-    ax_b.set_yticks(range(len(metrics)), [item[0] for item in metrics.values()])
-    ax_b.invert_yaxis()
-    ax_b.set_xlabel("Count ratio per SD (95% CI)")
-    handles = [
-        mpl.lines.Line2D([], [], color=color, marker=marker, linestyle="none", markersize=4)
-        for _, color, marker in metrics.values()
+    source = Source("manuscript_disease_prediction/disease_prediction_metrics.csv", 6)
+    fields = ["stage", "status", "model", "n", "score", "benefit_vs_chronological_age",
+              "benefit_ci_low", "benefit_ci_high", "q_global"]
+    frame = _read(outdir, source, fields)
+    burden = frame.loc[frame.stage.eq("burden") & frame.status.eq("ok")].set_index("model")
+    reference = burden.loc["chronological_age"]
+    fig = _figure(profile, 120, 4.8)
+    grid = fig.add_gridspec(2, 2, height_ratios=[1, 0.16], wspace=0.16)
+    groups = ("retinal", "dnam", "combined")
+    labels = ["Retinal", "Both DNAm clocks", "Retinal + DNAm"]
+    family_specs = [
+        ("age", "Clock age", RETINAL, "o", -0.13),
+        ("acceleration", "Acceleration category", EPIGENETIC, "s", 0.13),
     ]
-    disease = supported.loc[supported.stage.isin(["prevalent", "incident"])].copy()
-    if disease.empty:
-        raise MissingFigureInput("Figure 5C/D lack eligible disease estimates")
-    disease[["coefficient", "lo", "hi"]] = np.log(disease[["effect_ratio", "ci_low", "ci_high"]])
-    limit = 1.06 * max(abs(disease.lo.min()), abs(disease.hi.max()))
-    records = [
-        _record("A", [prediction_src], [ax_a], n=int(prediction.n.min()),
-                prediction=prediction.to_dict("records")),
-        _record("B", [clinical_src], [ax_b], n=int(burden.n.min()),
-                associations=burden.reset_index().to_dict("records")),
+    records, axes = [], []
+    for i, (prefix, title) in enumerate([
+        ("", "Clock predictors alone"),
+        ("age_plus_", "Added to chronological age"),
+    ]):
+        ax = fig.add_subplot(grid[0, i], sharex=axes[0] if axes else None)
+        axes.append(ax)
+        plotted = []
+        ax.axvline(0, linestyle="--", color=REFERENCE, linewidth=0.75, zorder=0)
+        for family, _, color, marker, offset in family_specs:
+            work = burden.loc[[f"{prefix}{family}_{group}" for group in groups]]
+            y = np.arange(len(groups)) + offset
+            ax.hlines(y, work.benefit_ci_low, work.benefit_ci_high, color=color)
+            ax.plot(work.benefit_vs_chronological_age, y, marker=marker, color=color,
+                    linestyle="none", markersize=4)
+            plotted.extend(work.reset_index().to_dict("records"))
+        ax.set_yticks(range(len(groups)), labels)
+        ax.set_ylim(len(groups) - 0.5, -0.5)
+        ax.set_xlabel("MAE reduction (diseases; 95% CI)")
+        ax.grid(axis="y", color=LIGHT_GRAY, linewidth=0.65)
+        ax.set_axisbelow(True)
+        _panel_letter(ax, "AB"[i], profile)
+        _manuscript_heading(ax, title, profile)
+        records.append(_record("AB"[i], [source], [ax], n=int(reference.n),
+                               chronological_age_mae=float(reference.score), estimates=plotted))
+    legend = fig.add_subplot(grid[1, :])
+    legend.set_axis_off()
+    handles = [mpl.lines.Line2D([], [], linestyle="none", color=color, marker=marker, label=label)
+               for _, label, color, marker, _ in family_specs]
+    legend.legend(handles=handles, loc="center", ncol=2, frameon=False, fontsize=profile.tick_font)
+    return fig, records
+
+
+def _build_s14(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord]]:
+    source = Source("manuscript_disease_prediction/disease_prediction_metrics.csv", 6)
+    frame = _read(outdir, source, ["stage", "outcome", "outcome_label", "n", "events", "status",
+                                   "model", "benefit_vs_chronological_age", "q_global"])
+    disease = frame.loc[frame.stage.eq("prevalent")]
+    outcomes = disease[["outcome", "outcome_label", "events", "n"]].drop_duplicates()
+    outcomes = outcomes.set_index("outcome")
+    labels = [f"{r.outcome_label} ({int(r.events)}/{int(r.n):,})" for r in outcomes.itertuples()]
+    groups = ("retinal", "dnam", "combined")
+    column_labels = ["Retinal", "Both\nDNAm", "Retinal +\nDNAm"]
+    tables = [
+        disease.pivot(index="outcome", columns="model", values="benefit_vs_chronological_age")
+        .reindex(index=outcomes.index, columns=[f"{family}_{group}" for group in groups])
+        for family in ("age", "acceleration")
     ]
-    for ax, stage, letter in [(ax_c, "prevalent", "C"), (ax_d, "incident", "D")]:
-        work = disease.loc[disease.stage.eq(stage)]
-        if work.empty:
-            raise MissingFigureInput(f"Figure 5{letter} lacks eligible {stage} disease estimates")
-        labels = work[["outcome", "outcome_label", "events", "n"]].drop_duplicates().set_index("outcome")
-        if not labels.index.is_unique:
-            raise ValueError(f"Figure 5{letter} requires shared participants within each disease")
-        order = ["diabetes", "hypertension", "heart_disease", "asthma_or_copd", "osteoporosis",
-                 "low_back_pain", "arthritis_any", "cancer"]
-        no_estimate = flow.loc[flow.stage.eq(stage)].set_index("outcome")["events"]
-        order.extend(outcome for outcome in labels.index if outcome not in order)
-        positions = {outcome: y for y, outcome in enumerate(order)}
-        for y in range(len(order)):
-            ax.axhline(y, color=LIGHT_GRAY, linewidth=0.6, zorder=0)
-        ax.axvline(0, linestyle="--", color=NULL, linewidth=0.75)
-        for offset, (key, (_, color, marker)) in zip(np.linspace(-0.30, 0.30, len(metrics)), metrics.items()):
-            rows = work.loc[work.metric.eq(key)]
-            ax.errorbar(rows.coefficient, rows.outcome.map(positions) + offset,
-                        xerr=np.vstack([rows.coefficient - rows.lo, rows.hi - rows.coefficient]),
-                        fmt="none", color=color, linewidth=0.65, capsize=0)
-            for row in rows.itertuples():
-                ax.plot(row.coefficient, positions[row.outcome] + offset, marker=marker,
-                        ms=3.0, mec=color, mfc=color if row.q_global < 0.05 else WHITE)
-        tick_labels = []
-        for outcome in order:
-            if outcome in labels.index:
-                row = labels.loc[outcome]
-                tick_labels.append(f"{row.outcome_label}\n{int(row.events)}/{int(row.n):,}")
-            else:
-                disease_label = "Asthma or COPD" if outcome == "asthma_or_copd" else outcome.replace("_", " ").capitalize()
-                events = no_estimate.get(outcome, np.nan)
-                tick_labels.append(f"{disease_label}\n{int(events)} events" if pd.notna(events) else disease_label)
-                ax.text(0, positions[outcome], "Not estimated", ha="center", va="center",
-                        fontsize=profile.annotation_font, color=NULL,
-                        bbox={"facecolor": WHITE, "edgecolor": "none", "pad": 1})
-        ax.set_yticks(range(len(order)), tick_labels)
-        ax.set_ylim(len(order) - 0.5, -0.5)
-        ax.set_xlim(-limit, limit)
-        ax.set_xlabel("Log odds ratio per SD (95% CI)")
-        ax.legend(
-            handles, [item[0] for item in metrics.values()], loc="lower center",
-            bbox_to_anchor=(0.5, 1.01), ncols=3, frameon=False,
-            fontsize=profile.tick_font, columnspacing=0.7, handlelength=0.8, handletextpad=0.3,
-        )
-        ax.set_title(ax.get_title(), pad=30 if profile.name == "publication" else 42)
-        records.append(_record(letter, [clinical_src, flow_src], [ax], n=int(work.n.min()),
-                               associations=work.drop(columns=["lo", "hi"]).to_dict("records")))
+    extent = max([0.02, *(float(np.nanmax(abs(table))) for table in tables if table.notna().any().any())])
+    fig = _figure(profile, 143, 5.5)
+    grid = fig.add_gridspec(2, 2, height_ratios=[1, 0.065], wspace=0.08)
+    cmap = mpl.colormaps["RdBu"].copy()
+    cmap.set_bad(VERY_LIGHT_GRAY)
+    records = []
+    for i, (table, title) in enumerate(zip(tables, ["Clock age", "Acceleration category"])):
+        ax = fig.add_subplot(grid[0, i])
+        image = ax.imshow(np.ma.masked_invalid(table.to_numpy(float)), aspect="auto",
+                          cmap=cmap, vmin=-extent, vmax=extent)
+        ax.set_xticks(range(len(column_labels)), column_labels)
+        for y in np.flatnonzero(table.isna().all(axis=1)):
+            ax.text(1, y, "Not estimated", ha="center", va="center",
+                    fontsize=profile.annotation_font, color=NULL)
+        ax.set_yticks(range(len(labels)), labels if i == 0 else [""] * len(labels))
+        if i != 0:
+            ax.tick_params(axis="y", left=False)
+        _panel_letter(ax, "AB"[i], profile)
+        _manuscript_heading(ax, title, profile)
+        records.append(_record("AB"[i], [source], [ax],
+                               n=int(outcomes.n.min()), model_columns=list(table.columns),
+                               outcome_counts=outcomes.reset_index().to_dict("records")))
+    cax = fig.add_subplot(grid[1, :])
+    colorbar = fig.colorbar(image, cax=cax, orientation="horizontal")
+    colorbar.set_label("ΔAUROC vs. chronological age", fontsize=profile.axis_font)
     return fig, records
 
 
@@ -1773,11 +1748,12 @@ def _build_supplement(
         "S3": [
             (Source("chronological_model_tail_performance.csv", 12), "A"),
             (Source("three_age_paired_distance_tests.csv", 21), "B"),
-            (Source("figure_02_acceleration_correlation_forest.csv", 21), "C"),
         ],
         "S4": [
             (Source("figure_S2_pca_loadings.csv", 5), "A"),
             (Source("figure_S2_profile_counts.csv", 5), "B"),
+            (Source("manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv", 5), "C"),
+            (Source("epigenetic_target_prediction_beyond_age.csv", 49), "D"),
         ],
         "S6": [
             (Source("acuity_grip_cataract_quality_sensitivity.csv", 37), "A"),
@@ -1809,8 +1785,8 @@ def _build_supplement(
         1 if fid in {"S3", "S7"} or stack_for_slide else (2 if len(entries) > 1 else 1)
     )
     nrows = math.ceil(len(entries) / ncols)
-    height_mm = {"S2": 155, "S4": 110}.get(fid, min(220, 80 + 55 * nrows))
-    height_slide = {"S2": 5.7, "S6": 5.3}.get(fid, min(4.6, 2.4 + 1.7 * nrows))
+    height_mm = {"S2": 155, "S4": 172}.get(fid, min(220, 80 + 55 * nrows))
+    height_slide = {"S2": 5.7, "S4": 6.0, "S6": 5.3}.get(fid, min(4.6, 2.4 + 1.7 * nrows))
     fig = _figure(profile, height_mm, height_slide)
     if profile.name == "slide" and fid == "S6":
         gs = fig.add_gridspec(nrows, ncols, height_ratios=[0.64, 0.36])
@@ -1932,23 +1908,6 @@ def _build_supplement(
                 "Paired distance difference (years)",
                 NULL,
             )
-        elif fid == "S3" and idx == 2:
-            _slide_title(ax, "Alternative acceleration definitions", profile)
-            work = frame.copy()
-            q_col = "pearson_fdr_q" if "pearson_fdr_q" in work else "fdr_q_global"
-            _forest(
-                ax,
-                work.get("label", work["measure"]).astype(str),
-                work.pearson_r,
-                work.pearson_ci_low,
-                work.pearson_ci_high,
-                work[q_col],
-                profile,
-                "Pearson r with retinal acceleration",
-                EPIGENETIC,
-                symmetric=True,
-                null_band=0.02,
-            )
         elif fid == "S4" and idx == 0:
             work = frame.copy()
             component_labels = {
@@ -1971,8 +1930,11 @@ def _build_supplement(
                 .fillna(work["component_role"]),
             )
             ax.set_ylabel("PCA loading")
-            ax.legend(frameon=False, loc="upper right")
+            ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.01),
+                      ncols=3, fontsize=profile.tick_font, columnspacing=0.8,
+                      handlelength=0.9, handletextpad=0.35)
             _manuscript_heading(ax, "PCA loadings per model", profile)
+            ax.set_title(ax.get_title(), pad=27 if profile.name == "slide" else 19)
         elif fid == "S4" and idx == 1:
             work = frame.copy()
             y = np.arange(len(work))[::-1]
@@ -1985,6 +1947,13 @@ def _build_supplement(
                 ax, "Three-clock\nacceleration profiles" if profile.name == "slide"
                 else "Three-clock acceleration profiles", profile,
             )
+        elif fid == "S4" and idx == 2:
+            labels = frame.direction_label.str.replace("Both DNAm ages", "Both DNAm", regex=False)
+            _cross_clock_increment(ax, frame, labels, profile)
+            _manuscript_heading(ax, "Prediction between clock ages", profile)
+        elif fid == "S4" and idx == 3:
+            _cross_clock_increment(ax, frame, frame.clock_label, profile)
+            _manuscript_heading(ax, "DNAm prediction\nfrom embeddings", profile)
         elif fid == "S5":
             work = frame.loc[
                 frame.get("manuscript_eligible", True).astype(bool)
@@ -2225,7 +2194,6 @@ def _build_supplement(
                     "Mean Horvath-Hannum acceleration": "Mean DNAm",
                     "Cross-fitted Horvath acceleration": "Horvath",
                     "Cross-fitted Hannum acceleration": "Hannum",
-                    "Released acceleration difference": "Released difference",
                     "Released residual acceleration": "Released residual",
                 }
             )
@@ -2435,7 +2403,7 @@ def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
     header = fig.add_subplot(grid[0, :])
     header.set_axis_off()
     header.text(
-        0.5, 0.85, "Disease-Burden Associations With and Without BMI",
+        0.5, 0.85, "Disease-Burden Associations by BMI Adjustment",
         transform=header.transAxes, ha="center", va="center", fontfamily="serif",
         fontsize=profile.axis_font, fontweight="bold",
     )
@@ -2446,6 +2414,7 @@ def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
     handles = [Rectangle((0, 0), 1, 1, facecolor=color, edgecolor=RETINAL, label=label)
                for _, label, color in series]
     header.legend(handles=handles, loc="lower center", ncol=2, frameon=False)
+    adjusted_label = "With BMI category" if "bmi_specification" in frame else "With BMI"
     records = []
     for i, (stage, title) in enumerate(stages):
         matched = pd.DataFrame([
@@ -2456,8 +2425,8 @@ def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
             raise ValueError(f"Figure S13 requires equal sample sizes and test counts for {stage}")
         n = int(matched.n.iloc[0])
         tests = int(matched.estimable_associations.iloc[0])
-        if n < 1 or tests != 7:
-            raise ValueError(f"Figure S13 requires all seven acceleration definitions and a matched sample for {stage}")
+        if n < 1 or tests != 6:
+            raise ValueError(f"Figure S13 requires all six acceleration definitions and a matched sample for {stage}")
         if not (matched.global_q_lt_0_05.le(matched.nominal_p_lt_0_05)
                 & matched.nominal_p_lt_0_05.le(tests) & matched.global_q_lt_0_05.ge(0)).all():
             raise ValueError(f"Invalid significance counts for {stage}")
@@ -2471,9 +2440,9 @@ def _build_s13(profile: Profile, outdir: Path) -> tuple[Figure, list[PanelRecord
             ax.bar_label(bars, padding=3, fontsize=profile.annotation_font)
         ax.set_ylim(0, tests + 0.6)
         ax.set_yticks(range(tests + 1))
-        ax.set_xticks([0, 1], ["Without BMI", "With BMI"])
+        ax.set_xticks([0, 1], ["Without BMI", adjusted_label])
         if i == 0:
-            ax.set_ylabel("Associations below threshold (of 7)")
+            ax.set_ylabel(f"Associations below threshold (of {tests})")
         ax.set_axisbelow(True)
         ax.grid(axis="y", color=LIGHT_GRAY)
         records.append(_record("AB"[i], [source], [header, ax], n=n,
@@ -2502,6 +2471,7 @@ BUILDERS = {
     "S11": _build_s11,
     "S12": lambda p, o: _build_supplement("S3", p, o),
     "S13": _build_s13,
+    "S14": _build_s14,
 }
 
 
@@ -2796,21 +2766,26 @@ def render_figure(figure_id: str, profile: str, outdir: Path) -> list[Path]:
     return paths
 
 
-def build_contact_sheet(outdir: Path) -> Path:
+def build_contact_sheet(
+    outdir: Path, figure_ids: Sequence[str] | None = None, filename: str = "contact_sheet.pdf",
+) -> Path:
     """Merge the publication PDFs into a one-figure-per-page contact sheet."""
     from pypdf import PdfReader, PdfWriter
 
     outdir = Path(outdir)
     writer = PdfWriter()
-    for fid in BUILDERS:
+    for fid in BUILDERS if figure_ids is None else figure_ids:
         path = outdir / "publication" / f"figure_{fid}.pdf"
         if not path.is_file():
             raise MissingFigureInput(f"Cannot build contact sheet; missing {path}")
         for page in PdfReader(path).pages:
             writer.add_page(page)
-    destination = outdir / "contact_sheet.pdf"
-    with destination.open("wb") as stream:
-        writer.write(stream)
+    destination = outdir / filename
+    with tempfile.TemporaryDirectory(prefix="clsa_contact_sheet_") as tmp:
+        local = Path(tmp) / destination.name
+        with local.open("wb") as stream:
+            writer.write(stream)
+        shutil.copyfile(local, destination)
     return destination
 
 

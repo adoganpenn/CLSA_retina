@@ -39,11 +39,12 @@ def test_canonical_renderer_statistics_inventory_is_complete():
     assert "../06_symmetric_calibration/01_private/three_clock_crossfitted_calibrated_predictions_private.parquet" in files
     assert "../06_symmetric_calibration/02_statistics/three_clock_calibration_metrics.csv" in files
     assert "table_S4_bmi_sensitivity.csv" in files
-    assert CANONICAL_FIGURE_IDS[-1] == "S13"
+    assert CANONICAL_FIGURE_IDS[-1] == "S14"
+    assert manuscript_pipeline_module.MAIN_FIGURE_IDS == ("02", "S3", "03", "05")
+    assert "manuscript_disease_prediction/disease_prediction_metrics.csv" in files
     assert "restricted_phenotypes/all_restricted_associations.csv" in files
     assert "restricted_phenotypes/figure_S10_restricted_associations.csv" in files
     assert "manuscript_figure5/03_statistics/bidirectional_scalar_age_prediction.csv" in files
-    assert "manuscript_figure5/03_statistics/separate_clock_associations.csv" in files
     assert "figure_S2_profile_counts.csv" in files
     assert "longitudinal_quality_adjusted_stability.csv" in files
     assert all(requirement.producing_cell > 0 for requirement in requirements)
@@ -215,6 +216,7 @@ def test_bmi_summary_uses_the_matched_model_outputs(tmp_path):
     }))
     (bmi / "bmi_sensitivity_manifest.json").write_text(json.dumps({
         "bmi_source": str(private), "bmi_source_sha256": source["sha256"],
+        "bmi_specification": manuscript_pipeline_module.BMI_SPECIFICATION,
     }))
     for spec, n, successes in [
         ("full_without_bmi", 1405, (6, 6)),
@@ -223,7 +225,9 @@ def test_bmi_summary_uses_the_matched_model_outputs(tmp_path):
     ]:
         stats = bmi / spec / "03_statistics"
         stats.mkdir(parents=True)
-        terms = ["age_z", "baseline_bmi"] if spec == "matched_with_bmi" else ["age_z"]
+        terms = ["age_z"]
+        if spec == "matched_with_bmi":
+            terms.append(manuscript_pipeline_module.BMI_CATEGORY_TERM)
         (stats.parent / "analysis_manifest.json").write_text(json.dumps({
             "sources": [source], "covariate_terms": terms,
         }))
@@ -246,6 +250,16 @@ def test_bmi_summary_uses_the_matched_model_outputs(tmp_path):
     assert adjusted["nominal_p_lt_0_05"].tolist() == [4, 2]
     assert adjusted["global_q_lt_0_05"].tolist() == [0, 0]
     assert (tmp_path / "table_S4_bmi_sensitivity.csv").is_file()
+    assert adjusted["bmi_specification"].eq(manuscript_pipeline_module.BMI_SPECIFICATION).all()
+
+    bmi_manifest_path = bmi / "bmi_sensitivity_manifest.json"
+    categorical_manifest = bmi_manifest_path.read_text()
+    old_manifest = json.loads(categorical_manifest)
+    old_manifest["bmi_specification"] = "Continuous baseline BMI"
+    bmi_manifest_path.write_text(json.dumps(old_manifest))
+    with pytest.raises(ValueError, match="older specification"):
+        manuscript_pipeline_module.export_bmi_sensitivity_summary(bmi, tmp_path, main)
+    bmi_manifest_path.write_text(categorical_manifest)
 
     changed_flow = bmi / "matched_with_bmi/03_statistics/cohort_flow.csv"
     pd.DataFrame({"stage": ["prevalent"], "common_model_n": [1401]}).to_csv(

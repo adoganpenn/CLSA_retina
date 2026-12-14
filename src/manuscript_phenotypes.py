@@ -115,6 +115,9 @@ def export_restricted_phenotypes(statistics_root: Path) -> Path:
     if sensitivity_source.is_file():
         saved_sensitivity = pd.read_csv(sensitivity_source)
         allowed = table[["variable", "domain", "construct"]].drop_duplicates()
+        saved_sensitivity = saved_sensitivity.loc[
+            ~saved_sensitivity["outcome"].eq("z_sensitivity_epigenetic_age_acceleration_difference")
+        ]
         sensitivity = saved_sensitivity.merge(
             allowed, on="variable", validate="many_to_one"
         )

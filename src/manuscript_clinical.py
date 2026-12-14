@@ -30,12 +30,6 @@ METRICS = {
         "released",
         "#7C3AED",
     ),
-    "released_difference": (
-        "epigenetic_age_acceleration_difference",
-        "Released acceleration difference",
-        "released",
-        "#6B7280",
-    ),
 }
 DISEASES = {
     "diabetes": "Diabetes",
@@ -60,7 +54,7 @@ MISSING = {
     "-99993",
     "-99999",
 }
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 def numeric(series):

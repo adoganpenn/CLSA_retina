@@ -45,8 +45,26 @@ CANONICAL_FIGURE_IDS = (
     "S11",
     "S12",
     "S13",
+    "S14",
 )
+# Archive IDs are stable. This is the page order and numbering for the manuscript.
+MAIN_FIGURE_IDS = ("02", "S3", "03", "05")
+SUPPLEMENT_FIGURE_IDS = (
+    "01", "S1", "S4", "S12", "S5", "S6", "S10", "S2", "S7", "S11", "04", "S14", "S13",
+)
+MANUSCRIPT_FIGURE_LABELS = {
+    **{fid: f"Figure {i}" for i, fid in enumerate(MAIN_FIGURE_IDS, 1)},
+    **{fid: f"Figure S{i}" for i, fid in enumerate(SUPPLEMENT_FIGURE_IDS, 1)},
+}
 CANONICAL_PROFILES = ("publication", "slide")
+BMI_CATEGORY_COLUMN = "baseline_bmi_category"
+BMI_REFERENCE = "Healthy weight"
+BMI_CATEGORY_TERM = f"C({BMI_CATEGORY_COLUMN}, Treatment(reference={BMI_REFERENCE!r}))"
+BMI_SPECIFICATION = "categorical_baseline_bmi_v2_four_levels"
+BMI_TERMS = {
+    "bmi", "body_mass_index", "baseline_bmi",
+    BMI_CATEGORY_COLUMN, f"C({BMI_CATEGORY_COLUMN})", BMI_CATEGORY_TERM,
+}
 
 
 @dataclass(frozen=True)
@@ -406,11 +424,13 @@ def export_bmi_sensitivity_summary(
     """Publish the aggregate Table S4 and Figure S13 source from a completed BMI run."""
     run_root = Path(run_root)
     bmi_manifest = json.loads((run_root / "bmi_sensitivity_manifest.json").read_text())
+    if bmi_manifest.get("bmi_specification") != BMI_SPECIFICATION:
+        raise ValueError("Saved BMI models use an older specification. Set run_bmi_sensitivity=true.")
     if bmi_manifest["bmi_source_sha256"] != sha256_file(Path(bmi_manifest["bmi_source"])):
         raise ValueError("Baseline BMI source changed. Set run_bmi_sensitivity=true.")
 
     figure5 = json.loads((figure5_root / "analysis_manifest.json").read_text())
-    if {"bmi", "body_mass_index", "baseline_bmi"}.intersection(figure5["covariate_terms"]):
+    if BMI_TERMS.intersection(figure5["covariate_terms"]):
         raise ValueError("The primary Figure 5 must omit BMI. Set run_figure5_analysis=true.")
     expected_sources = {Path(row["path"]).name: row["sha256"] for row in figure5["sources"]}
     specifications = ("full_without_bmi", "matched_without_bmi", "matched_with_bmi")
@@ -421,8 +441,9 @@ def export_bmi_sensitivity_summary(
         model_root = run_root / specification
         manifest = json.loads((model_root / "analysis_manifest.json").read_text())
         source_hashes = {Path(row["path"]).name: row["sha256"] for row in manifest["sources"]}
-        bmi_model = "baseline_bmi" in manifest["covariate_terms"]
-        if source_hashes != expected_sources or bmi_model != (specification == "matched_with_bmi"):
+        bmi_terms = BMI_TERMS.intersection(manifest["covariate_terms"])
+        expected_bmi_terms = {BMI_CATEGORY_TERM} if specification == "matched_with_bmi" else set()
+        if source_hashes != expected_sources or bmi_terms != expected_bmi_terms:
             raise ValueError(f"BMI inputs or covariates differ for {specification}. Rerun BMI sensitivity.")
         stats = model_root / "03_statistics"
         flow = pd.read_csv(stats / "cohort_flow.csv")
@@ -441,6 +462,7 @@ def export_bmi_sensitivity_summary(
         summary["specification"] = specification
         summary["n"] = summary["stage"].map(burden_n["first"]).astype("Int64")
         summary["source_run"] = run_root.name
+        summary["bmi_specification"] = BMI_SPECIFICATION
         summaries.append(summary)
 
     pd.testing.assert_frame_equal(flows["matched_without_bmi"], flows["matched_with_bmi"])
@@ -469,11 +491,13 @@ def read_matched_bmi_burden(run_root: Path) -> pd.DataFrame:
     return burden.sort_values(["stage", "metric"], kind="stable").reset_index(drop=True)
 
 
-def canonical_slide_previews(figure_root: Path) -> list[Path]:
+def canonical_slide_previews(
+    figure_root: Path, figure_ids: Sequence[str] = CANONICAL_FIGURE_IDS,
+) -> list[Path]:
     figure_root = Path(figure_root)
     paths = [
         figure_root / "slide" / f"figure_{figure_id}.png"
-        for figure_id in CANONICAL_FIGURE_IDS
+        for figure_id in figure_ids
     ]
     missing = [path for path in paths if not path.is_file()]
     if missing:
