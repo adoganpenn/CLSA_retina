@@ -1510,12 +1510,158 @@ def metric_improvement(full_value: float, reduced_value: float, metric: str) -> 
     return full_value - reduced_value if higher_is_better else reduced_value - full_value
 
 
+def _weighted_auc_and_average_precision(
+    outcome: np.ndarray,
+    prediction: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact frequency-weighted AUC and AP for bootstrap rows."""
+    order = np.argsort(-prediction, kind="mergesort")
+    sorted_prediction = prediction[order]
+    sorted_outcome = outcome[order]
+    sorted_weights = weights[:, order]
+    starts = np.r_[
+        0,
+        np.flatnonzero(sorted_prediction[1:] != sorted_prediction[:-1]) + 1,
+    ]
+    positive = np.add.reduceat(
+        sorted_weights * sorted_outcome[None, :], starts, axis=1
+    )
+    negative = np.add.reduceat(
+        sorted_weights * (1.0 - sorted_outcome)[None, :], starts, axis=1
+    )
+    cumulative_positive = np.cumsum(positive, axis=1)
+    cumulative_negative = np.cumsum(negative, axis=1)
+    total_positive = cumulative_positive[:, -1]
+    total_negative = cumulative_negative[:, -1]
+
+    auc_denominator = total_positive * total_negative
+    lower_score_negative = total_negative[:, None] - cumulative_negative
+    auc_numerator = np.sum(
+        positive * (lower_score_negative + 0.5 * negative), axis=1
+    )
+    auc = np.divide(
+        auc_numerator,
+        auc_denominator,
+        out=np.full(len(weights), np.nan),
+        where=auc_denominator > 0,
+    )
+
+    cumulative_total = cumulative_positive + cumulative_negative
+    precision = np.divide(
+        cumulative_positive,
+        cumulative_total,
+        out=np.zeros_like(cumulative_positive, dtype=float),
+        where=cumulative_total > 0,
+    )
+    average_precision = np.divide(
+        np.sum(positive * precision, axis=1),
+        total_positive,
+        out=np.full(len(weights), np.nan),
+        where=(total_positive > 0) & (total_negative > 0),
+    )
+    return auc, average_precision
+
+
+def _count_metric_values(
+    frame: pd.DataFrame,
+    weights: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Evaluate all Analysis 3 metrics for frequency-weighted resamples."""
+    observed = frame["new_disease_count"].to_numpy(float)
+    predicted = np.clip(
+        frame["predicted_count"].to_numpy(float), 1e-8, None
+    )
+    sample_size = weights.sum(axis=1).astype(float)
+    weighted_observed = weights @ observed
+    squared_error = (observed - predicted) ** 2
+    sse = weights @ squared_error
+    sst = weights @ (observed**2) - weighted_observed**2 / sample_size
+    r2 = np.divide(
+        sse,
+        sst,
+        out=np.full(len(weights), np.nan),
+        where=sst > 0,
+    )
+    r2 = 1.0 - r2
+    poisson_log_term = np.zeros_like(observed)
+    positive_count = observed > 0
+    poisson_log_term[positive_count] = observed[positive_count] * np.log(
+        observed[positive_count] / predicted[positive_count]
+    )
+    poisson_terms = 2.0 * (poisson_log_term - observed + predicted)
+    values = {
+        "r2": r2,
+        "mae": (weights @ np.abs(observed - predicted)) / sample_size,
+        "rmse": np.sqrt(sse / sample_size),
+        "poisson_deviance": (weights @ poisson_terms) / sample_size,
+    }
+
+    binary_prediction = frame["predicted_multimorbidity"].to_numpy(float)
+    valid = np.isfinite(binary_prediction)
+    if not valid.any():
+        missing = np.full(len(weights), np.nan)
+        for metric in (
+            "multimorbidity_auc",
+            "multimorbidity_average_precision",
+            "multimorbidity_brier",
+            "multimorbidity_log_loss",
+        ):
+            values[metric] = missing.copy()
+        return values
+
+    binary_outcome = frame.loc[valid, "incident_multimorbidity"].to_numpy(int)
+    binary_prediction = np.clip(binary_prediction[valid], 1e-8, 1 - 1e-8)
+    binary_weights = weights[:, valid]
+    binary_size = binary_weights.sum(axis=1).astype(float)
+    binary_positive = binary_weights @ binary_outcome
+    binary_has_two_classes = (
+        (binary_positive > 0) & (binary_positive < binary_size)
+    )
+    auc, average_precision = _weighted_auc_and_average_precision(
+        binary_outcome,
+        binary_prediction,
+        binary_weights,
+    )
+    brier_terms = (binary_outcome - binary_prediction) ** 2
+    log_loss_terms = -(
+        binary_outcome * np.log(binary_prediction)
+        + (1 - binary_outcome) * np.log1p(-binary_prediction)
+    )
+    values.update(
+        {
+            "multimorbidity_auc": auc,
+            "multimorbidity_average_precision": average_precision,
+            "multimorbidity_brier": np.divide(
+                binary_weights @ brier_terms,
+                binary_size,
+                out=np.full(len(weights), np.nan),
+                where=binary_has_two_classes,
+            ),
+            "multimorbidity_log_loss": np.divide(
+                binary_weights @ log_loss_terms,
+                binary_size,
+                out=np.full(len(weights), np.nan),
+                where=binary_has_two_classes,
+            ),
+        }
+    )
+    return values
+
+
 def paired_count_bootstrap(
     predictions: pd.DataFrame,
     comparisons: dict[str, tuple[str, str]],
     repetitions: int,
     seed: int,
 ) -> pd.DataFrame:
+    """Shared paired bootstrap without repeated pandas slicing.
+
+    Frequency weights exactly represent participant resampling with replacement.
+    A single resample is reused across models, metrics, and comparisons.
+    """
+    if repetitions < 1:
+        raise ValueError("Bootstrap repetitions must be positive.")
     rng = np.random.default_rng(seed)
     model_frames = {
         model: group.sort_values(["fold", "participant_id"]).reset_index(drop=True)
@@ -1529,7 +1675,7 @@ def paired_count_bootstrap(
             ["participant_id", "fold", "new_disease_count", "incident_multimorbidity"]
         ].equals(reference):
             raise ValueError(f"Disease prediction rows differ for model {model}.")
-    metrics = [
+    metrics = (
         "r2",
         "mae",
         "rmse",
@@ -1538,14 +1684,50 @@ def paired_count_bootstrap(
         "multimorbidity_average_precision",
         "multimorbidity_brier",
         "multimorbidity_log_loss",
-    ]
+    )
+    participant_count = len(reference)
+    point_weights = np.ones((1, participant_count), dtype=np.int32)
+    point_values = {
+        model: {
+            metric: float(value[0])
+            for metric, value in _count_metric_values(frame, point_weights).items()
+        }
+        for model, frame in model_frames.items()
+    }
+    bootstrap_values = {
+        model: {
+            metric: np.full(repetitions, np.nan)
+            for metric in metrics
+        }
+        for model in model_frames
+    }
+    batch_size = min(25, repetitions)
+    next_progress = max(1, repetitions // 10)
+    for start in range(0, repetitions, batch_size):
+        stop = min(start + batch_size, repetitions)
+        weights = np.vstack(
+            [
+                np.bincount(
+                    rng.integers(0, participant_count, participant_count),
+                    minlength=participant_count,
+                )
+                for _ in range(stop - start)
+            ]
+        ).astype(np.int32, copy=False)
+        for model, frame in model_frames.items():
+            batch_values = _count_metric_values(frame, weights)
+            for metric in metrics:
+                bootstrap_values[model][metric][start:stop] = batch_values[metric]
+        if stop >= next_progress or stop == repetitions:
+            print(f"Disease bootstrap {stop:,}/{repetitions:,} complete.")
+            while next_progress <= stop:
+                next_progress += max(1, repetitions // 10)
+
     rows = []
     for comparison, (reduced_name, full_name) in comparisons.items():
-        reduced = model_frames[reduced_name]
-        full = model_frames[full_name]
         for metric in metrics:
-            reduced_value = metric_value(reduced, metric)
-            full_value = metric_value(full, metric)
+            reduced_value = point_values[reduced_name][metric]
+            full_value = point_values[full_name][metric]
             point = metric_improvement(full_value, reduced_value, metric)
             if not np.isfinite(point):
                 rows.append(
@@ -1562,21 +1744,20 @@ def paired_count_bootstrap(
                     }
                 )
                 continue
-            values = []
-            for _ in range(repetitions):
-                indices = rng.integers(0, len(full), len(full))
-                sampled_full = full.iloc[indices]
-                sampled_reduced = reduced.iloc[indices]
-                try:
-                    values.append(
-                        metric_improvement(
-                            metric_value(sampled_full, metric),
-                            metric_value(sampled_reduced, metric),
-                            metric,
-                        )
-                    )
-                except Exception:
-                    values.append(np.nan)
+            if metric in {
+                "r2",
+                "multimorbidity_auc",
+                "multimorbidity_average_precision",
+            }:
+                values = (
+                    bootstrap_values[full_name][metric]
+                    - bootstrap_values[reduced_name][metric]
+                )
+            else:
+                values = (
+                    bootstrap_values[reduced_name][metric]
+                    - bootstrap_values[full_name][metric]
+                )
             rows.append(
                 {
                     "comparison": comparison,

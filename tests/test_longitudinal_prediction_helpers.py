@@ -151,6 +151,8 @@ def test_disease_accumulation_oof_and_metrics_smoke():
             "count_metrics",
             "metric_value",
             "metric_improvement",
+            "_weighted_auc_and_average_precision",
+            "_count_metric_values",
             "paired_count_bootstrap",
         }
     )
@@ -189,3 +191,52 @@ def test_disease_accumulation_oof_and_metrics_smoke():
     assert {"r2", "mae", "rmse", "poisson_deviance"}.issubset(set(metrics["metric"]))
     assert set(increments["comparison"]) == {"retinal_vs_base"}
     assert increments["improvement"].notna().any()
+
+
+def test_weighted_binary_metrics_match_explicit_resampling():
+    helpers = load_helpers(
+        {
+            "_weighted_auc_and_average_precision",
+            "_count_metric_values",
+            "metric_value",
+        }
+    )
+    outcome = np.array([0, 1, 0, 1, 1, 0])
+    prediction = np.array([0.1, 0.8, 0.2, 0.8, 0.6, 0.4])
+    weights = np.array(
+        [
+            [2, 1, 0, 3, 1, 2],
+            [1, 2, 3, 0, 2, 1],
+        ],
+        dtype=int,
+    )
+    auc, average_precision = helpers["_weighted_auc_and_average_precision"](
+        outcome,
+        prediction,
+        weights,
+    )
+    for row in range(len(weights)):
+        repeated_outcome = np.repeat(outcome, weights[row])
+        repeated_prediction = np.repeat(prediction, weights[row])
+        assert auc[row] == pytest.approx(
+            roc_auc_score(repeated_outcome, repeated_prediction)
+        )
+        assert average_precision[row] == pytest.approx(
+            average_precision_score(repeated_outcome, repeated_prediction)
+        )
+
+    frame = pd.DataFrame(
+        {
+            "new_disease_count": np.array([0, 2, 1, 3, 2, 0], dtype=float),
+            "predicted_count": np.array([0.2, 1.4, 0.8, 2.1, 1.2, 0.3]),
+            "incident_multimorbidity": outcome.astype(float),
+            "predicted_multimorbidity": prediction,
+        }
+    )
+    weighted = helpers["_count_metric_values"](frame, weights)
+    for row in range(len(weights)):
+        repeated = frame.iloc[np.repeat(np.arange(len(frame)), weights[row])]
+        for metric, values in weighted.items():
+            assert values[row] == pytest.approx(
+                helpers["metric_value"](repeated, metric)
+            )
