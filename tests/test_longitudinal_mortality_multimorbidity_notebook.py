@@ -7,6 +7,7 @@ NOTEBOOK = (
     / "notebooks"
     / "13_longitudinal_mortality_multimorbidity_prediction.py"
 )
+RECOVERY = NOTEBOOK.parent / "analysis3_bootstrap_recovery_cell.py"
 
 
 def source_code() -> str:
@@ -86,6 +87,20 @@ def test_incident_disease_accumulation_is_baseline_only_and_auditable():
         "disease_accumulation_incremental_metrics",
     ]:
         assert token in text
+
+
+def test_analysis3_filters_before_collection_and_reports_progress():
+    text = NOTEBOOK.read_text()
+    for token in [
+        '.filter("upper(visit) in (\'BL\', \'F1\', \'FUP1\')")',
+        'sort=False,',
+        'Disease prediction outer fold {fold}/{splitter.n_splits} starting.',
+    ]:
+        assert token in text
+    recovery = RECOVERY.read_text()
+    ast.parse(recovery)
+    assert "Recovery stage 1/6" in recovery
+    assert "aggregations =" not in recovery
 
 
 def test_private_and_aggregate_outputs_are_separated():

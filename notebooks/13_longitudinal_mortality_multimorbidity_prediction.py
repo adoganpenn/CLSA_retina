@@ -1279,14 +1279,31 @@ sap_prediction_columns = [
 ]
 if "smoking_status" in sap_available:
     sap_prediction_columns.append("smoking_status")
-sap_prediction = sap_spark.select(*sap_prediction_columns).toPandas()
+print("Analysis 3: collecting filtered BL/F1 questionnaire rows.", flush=True)
+sap_prediction = (
+    sap_spark.filter("upper(visit) in ('BL', 'F1', 'FUP1')")
+    .select(*sap_prediction_columns)
+    .toPandas()
+)
+print(
+    f"Analysis 3: collected {len(sap_prediction):,} questionnaire rows.",
+    flush=True,
+)
 sap_prediction["participant_id"] = normalize_identifier(sap_prediction["participant_id"])
 sap_prediction["visit"] = sap_prediction["visit"].astype("string").str.upper().replace("FUP1", "F1")
 sap_prediction = sap_prediction.loc[sap_prediction["visit"].isin(["BL", "F1"])]
-aggregations = {column: stable_first for column in sap_prediction.columns if column not in {"participant_id", "visit"}}
+print("Analysis 3: consolidating participant-visit rows.", flush=True)
 sap_prediction = (
-    sap_prediction.groupby(["participant_id", "visit"], as_index=False)
-    .agg(aggregations)
+    sap_prediction.groupby(
+        ["participant_id", "visit"],
+        as_index=False,
+        sort=False,
+    )
+    .first()
+)
+print(
+    f"Analysis 3: retained {len(sap_prediction):,} participant-visit rows.",
+    flush=True,
 )
 sap_bl = sap_prediction.loc[sap_prediction["visit"].eq("BL")].drop(columns="visit")
 sap_f1 = sap_prediction.loc[sap_prediction["visit"].eq("F1")].drop(columns="visit")
@@ -1361,6 +1378,10 @@ disease_prediction = disease_prediction.loc[
         "retinal_acceleration_bl",
     ]
 ).reset_index(drop=True)
+print(
+    f"Analysis 3: full longitudinal cohort has {len(disease_prediction):,} participants.",
+    flush=True,
+)
 
 
 def count_preprocessor(numeric_columns: list[str], categorical_columns: list[str]):
@@ -1400,6 +1421,10 @@ def disease_oof_predictions(
     splitter = KFold(n_splits=min(outer_folds, len(frame)), shuffle=True, random_state=seed)
     rows = []
     for fold, (train_index, test_index) in enumerate(splitter.split(frame), start=1):
+        print(
+            f"Disease prediction outer fold {fold}/{splitter.n_splits} starting.",
+            flush=True,
+        )
         train = frame.iloc[train_index].copy()
         test = frame.iloc[test_index].copy()
         for model_name, extra_numeric in models.items():
@@ -1437,6 +1462,10 @@ def disease_oof_predictions(
             else:
                 output["predicted_multimorbidity"] = np.nan
             rows.append(output)
+        print(
+            f"Disease prediction outer fold {fold}/{splitter.n_splits} complete.",
+            flush=True,
+        )
     return pd.concat(rows, ignore_index=True)
 
 

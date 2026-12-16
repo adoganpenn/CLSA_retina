@@ -11,7 +11,6 @@ for upstream_name in (
     "outer_folds",
     "minimum_events",
     "normalize_identifier",
-    "stable_first",
     "normalize_sex",
     "coerce_binary",
     "write_private",
@@ -25,6 +24,7 @@ for upstream_name in (
 
 
 # Reconstruct the canceled Analysis 3 cohort from the preserved upstream state.
+print("Recovery stage 1/6: validating questionnaire columns.", flush=True)
 sap_available = set(sap_spark.columns)
 missing_diseases = sorted(set(DISEASES) - sap_available)
 if missing_diseases:
@@ -42,7 +42,16 @@ sap_prediction_columns = [
 ]
 if "smoking_status" in sap_available:
     sap_prediction_columns.append("smoking_status")
-sap_prediction = sap_spark.select(*sap_prediction_columns).toPandas()
+print("Recovery stage 2/6: collecting filtered BL/F1 questionnaire rows.", flush=True)
+sap_prediction = (
+    sap_spark.filter("upper(visit) in ('BL', 'F1', 'FUP1')")
+    .select(*sap_prediction_columns)
+    .toPandas()
+)
+print(
+    f"Recovery: collected {len(sap_prediction):,} questionnaire rows.",
+    flush=True,
+)
 sap_prediction["participant_id"] = normalize_identifier(
     sap_prediction["participant_id"]
 )
@@ -55,14 +64,16 @@ sap_prediction["visit"] = (
 sap_prediction = sap_prediction.loc[
     sap_prediction["visit"].isin(["BL", "F1"])
 ]
-aggregations = {
-    column: stable_first
-    for column in sap_prediction.columns
-    if column not in {"participant_id", "visit"}
-}
+print("Recovery stage 3/6: consolidating participant-visit rows.", flush=True)
 sap_prediction = sap_prediction.groupby(
-    ["participant_id", "visit"], as_index=False
-).agg(aggregations)
+    ["participant_id", "visit"],
+    as_index=False,
+    sort=False,
+).first()
+print(
+    f"Recovery: retained {len(sap_prediction):,} participant-visit rows.",
+    flush=True,
+)
 sap_bl = sap_prediction.loc[sap_prediction["visit"].eq("BL")].drop(
     columns="visit"
 )
@@ -148,6 +159,11 @@ disease_prediction = disease_prediction.loc[
         "retinal_acceleration_bl",
     ]
 ).reset_index(drop=True)
+print(
+    "Recovery stage 4/6: constructed full longitudinal cohort with "
+    f"{len(disease_prediction):,} participants.",
+    flush=True,
+)
 
 
 def count_preprocessor(numeric_columns, categorical_columns):
@@ -196,6 +212,10 @@ def disease_oof_predictions(frame, models, seed):
     for fold, (train_index, test_index) in enumerate(
         splitter.split(frame), start=1
     ):
+        print(
+            f"Disease prediction outer fold {fold}/{splitter.n_splits} starting.",
+            flush=True,
+        )
         train = frame.iloc[train_index].copy()
         test = frame.iloc[test_index].copy()
         for model_name, extra_numeric in models.items():
@@ -239,7 +259,10 @@ def disease_oof_predictions(frame, models, seed):
             else:
                 output["predicted_multimorbidity"] = np.nan
             rows.append(output)
-        print(f"Disease prediction outer fold {fold} complete.")
+        print(
+            f"Disease prediction outer fold {fold}/{splitter.n_splits} complete.",
+            flush=True,
+        )
     return pd.concat(rows, ignore_index=True)
 
 
@@ -578,6 +601,7 @@ full_disease_models = {
     "clinical_base": [],
     "base_plus_retinal": ["retinal_acceleration_bl"],
 }
+print("Recovery stage 5/6: fitting full-cohort models.", flush=True)
 if "full_disease_oof" not in globals():
     full_disease_oof = disease_oof_predictions(
         disease_prediction,
@@ -606,6 +630,10 @@ dnam_disease_models = {
     "base_plus_retinal": ["retinal_acceleration_bl"],
     "base_plus_both": ["z_horvath_acceleration", "retinal_acceleration_bl"],
 }
+print(
+    "Recovery stage 6/6: fitting DNAm-subset models and writing outputs.",
+    flush=True,
+)
 if "dnam_disease_oof" not in globals():
     dnam_disease_oof = disease_oof_predictions(
         dnam_disease_prediction,
