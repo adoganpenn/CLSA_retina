@@ -3,6 +3,320 @@
 # entire file into a new Databricks cell. Completed OOF predictions are reused.
 
 
+for upstream_name in (
+    "sap_spark",
+    "DISEASES",
+    "longitudinal_full",
+    "three_clock",
+    "outer_folds",
+    "minimum_events",
+    "normalize_identifier",
+    "stable_first",
+    "normalize_sex",
+    "coerce_binary",
+    "write_private",
+    "write_aggregate",
+):
+    if upstream_name not in globals():
+        raise RuntimeError(
+            f"Upstream object {upstream_name} is unavailable. Rerun the "
+            "notebook only through Analysis 2, then run this recovery cell."
+        )
+
+
+# Reconstruct the canceled Analysis 3 cohort from the preserved upstream state.
+sap_available = set(sap_spark.columns)
+missing_diseases = sorted(set(DISEASES) - sap_available)
+if missing_diseases:
+    raise ValueError(
+        "SAP participant-visit table is missing prespecified diseases: "
+        + str(missing_diseases)
+    )
+
+sap_prediction_columns = [
+    "participant_id",
+    "visit",
+    "age_at_fundus_years",
+    "sex_at_birth",
+    *DISEASES,
+]
+if "smoking_status" in sap_available:
+    sap_prediction_columns.append("smoking_status")
+sap_prediction = sap_spark.select(*sap_prediction_columns).toPandas()
+sap_prediction["participant_id"] = normalize_identifier(
+    sap_prediction["participant_id"]
+)
+sap_prediction["visit"] = (
+    sap_prediction["visit"]
+    .astype("string")
+    .str.upper()
+    .replace("FUP1", "F1")
+)
+sap_prediction = sap_prediction.loc[
+    sap_prediction["visit"].isin(["BL", "F1"])
+]
+aggregations = {
+    column: stable_first
+    for column in sap_prediction.columns
+    if column not in {"participant_id", "visit"}
+}
+sap_prediction = sap_prediction.groupby(
+    ["participant_id", "visit"], as_index=False
+).agg(aggregations)
+sap_bl = sap_prediction.loc[sap_prediction["visit"].eq("BL")].drop(
+    columns="visit"
+)
+sap_f1 = sap_prediction.loc[sap_prediction["visit"].eq("F1")].drop(
+    columns="visit"
+)
+sap_wide = sap_bl.merge(
+    sap_f1,
+    on="participant_id",
+    how="inner",
+    validate="one_to_one",
+    suffixes=("_bl", "_f1"),
+)
+sap_wide["chronological_age_bl"] = pd.to_numeric(
+    sap_wide["age_at_fundus_years_bl"], errors="coerce"
+)
+sap_wide["chronological_age_f1"] = pd.to_numeric(
+    sap_wide["age_at_fundus_years_f1"], errors="coerce"
+)
+sap_wide["followup_interval_years"] = (
+    sap_wide["chronological_age_f1"] - sap_wide["chronological_age_bl"]
+)
+sap_wide["sex_female"] = normalize_sex(sap_wide["sex_at_birth_bl"])
+if "smoking_status_bl" not in sap_wide.columns:
+    sap_wide["smoking_status_bl"] = "Unavailable"
+
+complete_status_columns = []
+new_disease_columns = []
+for disease in DISEASES:
+    baseline_column = f"{disease}_bl_binary"
+    followup_column = f"{disease}_f1_binary"
+    new_column = f"incident_{disease}"
+    sap_wide[baseline_column] = coerce_binary(sap_wide[f"{disease}_bl"])
+    sap_wide[followup_column] = coerce_binary(sap_wide[f"{disease}_f1"])
+    sap_wide[new_column] = np.where(
+        sap_wide[baseline_column].notna()
+        & sap_wide[followup_column].notna(),
+        (
+            (sap_wide[baseline_column] == 0)
+            & (sap_wide[followup_column] == 1)
+        ).astype(float),
+        np.nan,
+    )
+    complete_status_columns.extend([baseline_column, followup_column])
+    new_disease_columns.append(new_column)
+
+sap_wide["complete_disease_pairs"] = (
+    sap_wide[complete_status_columns].notna().sum(axis=1) // 2
+)
+sap_wide["baseline_disease_burden"] = sap_wide[
+    [f"{disease}_bl_binary" for disease in DISEASES]
+].sum(axis=1, min_count=len(DISEASES))
+sap_wide["at_risk_disease_count"] = (
+    len(DISEASES) - sap_wide["baseline_disease_burden"]
+)
+sap_wide["new_disease_count"] = sap_wide[new_disease_columns].sum(
+    axis=1, min_count=len(DISEASES)
+)
+sap_wide["incident_multimorbidity"] = np.where(
+    sap_wide["new_disease_count"].notna(),
+    (sap_wide["new_disease_count"] >= 2).astype(float),
+    np.nan,
+)
+
+baseline_retinal_features = longitudinal_full[
+    ["participant_id", "retinal_acceleration_bl"]
+].drop_duplicates("participant_id")
+disease_prediction = sap_wide.merge(
+    baseline_retinal_features,
+    on="participant_id",
+    how="inner",
+    validate="one_to_one",
+)
+disease_prediction = disease_prediction.loc[
+    disease_prediction["complete_disease_pairs"].eq(len(DISEASES))
+    & disease_prediction["followup_interval_years"].between(0.25, 15)
+].dropna(
+    subset=[
+        "new_disease_count",
+        "baseline_disease_burden",
+        "chronological_age_bl",
+        "sex_female",
+        "retinal_acceleration_bl",
+    ]
+).reset_index(drop=True)
+
+
+def count_preprocessor(numeric_columns, categorical_columns):
+    return ColumnTransformer(
+        [
+            (
+                "numeric",
+                make_pipeline(
+                    SimpleImputer(strategy="median"),
+                    StandardScaler(),
+                ),
+                numeric_columns,
+            ),
+            (
+                "categorical",
+                make_pipeline(
+                    SimpleImputer(strategy="most_frequent"),
+                    OneHotEncoder(
+                        handle_unknown="ignore",
+                        drop="first",
+                        sparse_output=False,
+                    ),
+                ),
+                categorical_columns,
+            ),
+        ],
+        sparse_threshold=0.0,
+    )
+
+
+def disease_oof_predictions(frame, models, seed):
+    base_numeric = [
+        "chronological_age_bl",
+        "followup_interval_years",
+        "baseline_disease_burden",
+        "at_risk_disease_count",
+        "sex_female",
+    ]
+    categorical = ["smoking_status_bl"]
+    splitter = KFold(
+        n_splits=min(outer_folds, len(frame)),
+        shuffle=True,
+        random_state=seed,
+    )
+    rows = []
+    for fold, (train_index, test_index) in enumerate(
+        splitter.split(frame), start=1
+    ):
+        train = frame.iloc[train_index].copy()
+        test = frame.iloc[test_index].copy()
+        for model_name, extra_numeric in models.items():
+            numeric = [*base_numeric, *extra_numeric]
+            poisson = make_pipeline(
+                count_preprocessor(numeric, categorical),
+                PoissonRegressor(alpha=0.1, max_iter=2000),
+            )
+            poisson.fit(
+                train[numeric + categorical], train["new_disease_count"]
+            )
+            predicted_count = np.clip(
+                poisson.predict(test[numeric + categorical]), 1e-8, None
+            )
+            output = test[
+                [
+                    "participant_id",
+                    "new_disease_count",
+                    "incident_multimorbidity",
+                ]
+            ].copy()
+            output["predicted_count"] = predicted_count
+            output["model"] = model_name
+            output["fold"] = fold
+
+            if (
+                train["incident_multimorbidity"].sum() >= minimum_events
+                and train["incident_multimorbidity"].nunique() == 2
+            ):
+                classifier = make_pipeline(
+                    count_preprocessor(numeric, categorical),
+                    LogisticRegression(C=1.0, penalty="l2", max_iter=2000),
+                )
+                classifier.fit(
+                    train[numeric + categorical],
+                    train["incident_multimorbidity"].astype(int),
+                )
+                output["predicted_multimorbidity"] = (
+                    classifier.predict_proba(test[numeric + categorical])[:, 1]
+                )
+            else:
+                output["predicted_multimorbidity"] = np.nan
+            rows.append(output)
+        print(f"Disease prediction outer fold {fold} complete.")
+    return pd.concat(rows, ignore_index=True)
+
+
+def count_metrics(predictions):
+    rows = []
+    for model, group in predictions.groupby("model"):
+        observed = group["new_disease_count"].to_numpy(float)
+        predicted = np.clip(
+            group["predicted_count"].to_numpy(float), 1e-8, None
+        )
+        rows.extend(
+            [
+                {
+                    "model": model,
+                    "metric": "r2",
+                    "value": r2_score(observed, predicted),
+                },
+                {
+                    "model": model,
+                    "metric": "mae",
+                    "value": mean_absolute_error(observed, predicted),
+                },
+                {
+                    "model": model,
+                    "metric": "rmse",
+                    "value": math.sqrt(mean_squared_error(observed, predicted)),
+                },
+                {
+                    "model": model,
+                    "metric": "poisson_deviance",
+                    "value": mean_poisson_deviance(observed, predicted),
+                },
+            ]
+        )
+        binary = group.dropna(subset=["predicted_multimorbidity"])
+        if binary["incident_multimorbidity"].nunique() == 2:
+            y = binary["incident_multimorbidity"].astype(int).to_numpy()
+            p = np.clip(
+                binary["predicted_multimorbidity"].to_numpy(float),
+                1e-8,
+                1 - 1e-8,
+            )
+            rows.extend(
+                [
+                    {
+                        "model": model,
+                        "metric": "multimorbidity_auc",
+                        "value": roc_auc_score(y, p),
+                    },
+                    {
+                        "model": model,
+                        "metric": "multimorbidity_average_precision",
+                        "value": average_precision_score(y, p),
+                    },
+                    {
+                        "model": model,
+                        "metric": "multimorbidity_brier",
+                        "value": brier_score_loss(y, p),
+                    },
+                    {
+                        "model": model,
+                        "metric": "multimorbidity_log_loss",
+                        "value": log_loss(y, p),
+                    },
+                ]
+            )
+    metrics = pd.DataFrame(rows)
+    counts = predictions.groupby("model").size()
+    metrics["participants"] = metrics["model"].map(counts)
+    metrics["multimorbidity_events"] = metrics["model"].map(
+        predictions.groupby("model")["incident_multimorbidity"]
+        .sum()
+        .astype(int)
+    )
+    return metrics
+
+
 def _recovery_weighted_auc_ap(outcome, prediction, weights):
     order = np.argsort(-prediction, kind="mergesort")
     sorted_prediction = prediction[order]
