@@ -1279,32 +1279,46 @@ sap_prediction_columns = [
 ]
 if "smoking_status" in sap_available:
     sap_prediction_columns.append("smoking_status")
-print("Analysis 3: collecting filtered BL/F1 questionnaire rows.", flush=True)
-sap_prediction = (
+print(
+    "Analysis 3: consolidating BL/F1 questionnaire rows in Spark.",
+    flush=True,
+)
+from pyspark.sql import functions as spark_functions
+
+sap_prediction_spark = (
     sap_spark.filter("upper(visit) in ('BL', 'F1', 'FUP1')")
     .select(*sap_prediction_columns)
+    .withColumn(
+        "visit",
+        spark_functions.when(
+            spark_functions.upper(spark_functions.col("visit")) == "FUP1",
+            spark_functions.lit("F1"),
+        ).otherwise(spark_functions.upper(spark_functions.col("visit"))),
+    )
+)
+sap_value_columns = [
+    column
+    for column in sap_prediction_columns
+    if column not in {"participant_id", "visit"}
+]
+sap_prediction = (
+    sap_prediction_spark.groupBy("participant_id", "visit")
+    .agg(
+        *[
+            spark_functions.first(column, ignorenulls=True).alias(column)
+            for column in sap_value_columns
+        ]
+    )
     .toPandas()
 )
 print(
-    f"Analysis 3: collected {len(sap_prediction):,} questionnaire rows.",
+    "Analysis 3: transferred "
+    f"{len(sap_prediction):,} consolidated participant-visit rows.",
     flush=True,
 )
 sap_prediction["participant_id"] = normalize_identifier(sap_prediction["participant_id"])
-sap_prediction["visit"] = sap_prediction["visit"].astype("string").str.upper().replace("FUP1", "F1")
-sap_prediction = sap_prediction.loc[sap_prediction["visit"].isin(["BL", "F1"])]
-print("Analysis 3: consolidating participant-visit rows.", flush=True)
-sap_prediction = (
-    sap_prediction.groupby(
-        ["participant_id", "visit"],
-        as_index=False,
-        sort=False,
-    )
-    .first()
-)
-print(
-    f"Analysis 3: retained {len(sap_prediction):,} participant-visit rows.",
-    flush=True,
-)
+sap_prediction["visit"] = sap_prediction["visit"].astype("string")
+print("Analysis 3: constructing the paired-visit cohort in pandas.", flush=True)
 sap_bl = sap_prediction.loc[sap_prediction["visit"].eq("BL")].drop(columns="visit")
 sap_f1 = sap_prediction.loc[sap_prediction["visit"].eq("F1")].drop(columns="visit")
 sap_wide = sap_bl.merge(

@@ -89,11 +89,12 @@ def test_incident_disease_accumulation_is_baseline_only_and_auditable():
         assert token in text
 
 
-def test_analysis3_filters_before_collection_and_reports_progress():
+def test_analysis3_consolidates_in_spark_before_collection_and_reports_progress():
     text = NOTEBOOK.read_text()
     for token in [
         '.filter("upper(visit) in (\'BL\', \'F1\', \'FUP1\')")',
-        'sort=False,',
+        '.groupBy("participant_id", "visit")',
+        "spark_functions.first(column, ignorenulls=True)",
         'Disease prediction outer fold {fold}/{splitter.n_splits} starting.',
     ]:
         assert token in text
@@ -101,6 +102,7 @@ def test_analysis3_filters_before_collection_and_reports_progress():
     ast.parse(recovery)
     assert "Recovery stage 1/6" in recovery
     assert "aggregations =" not in recovery
+    assert "sap_prediction.groupby" not in recovery
 
 
 def test_private_and_aggregate_outputs_are_separated():
