@@ -488,28 +488,54 @@ def prediction_rows(
     return output
 
 
+def _admissible_pair_count(time: np.ndarray, event: np.ndarray) -> int:
+    """Count Harrell-admissible pairs without constructing pair arrays."""
+    order = np.argsort(time, kind="mergesort")
+    sorted_time = time[order]
+    sorted_event = event[order]
+    _, starts, counts = np.unique(
+        sorted_time,
+        return_index=True,
+        return_counts=True,
+    )
+    participants_later = len(time)
+    admissible_pairs = 0
+    for start, count in zip(starts, counts):
+        stop = start + count
+        events_at_time = int(sorted_event[start:stop].sum())
+        censored_at_time = int(count - events_at_time)
+        participants_later -= int(count)
+        admissible_pairs += (
+            events_at_time * participants_later
+            + events_at_time * censored_at_time
+        )
+    return int(admissible_pairs)
+
+
 def comparable_pair_counts(frame: pd.DataFrame, risk_column: str = "log_risk") -> tuple[float, int]:
+    """Return concordant-pair numerator and admissible pairs in O(n log n).
+
+    Higher ``risk_column`` values mean higher mortality risk. Lifelines expects
+    higher predicted scores to mean longer survival, so the risk is negated.
+    """
+    from lifelines.utils import concordance_index
+
     time = frame["followup_years"].to_numpy(float)
     event = frame["event"].to_numpy(int)
     risk = frame[risk_column].to_numpy(float)
-    i, j = np.triu_indices(len(frame), 1)
-    eligible = (
-        ((time[i] < time[j]) & (event[i] == 1))
-        | ((time[j] < time[i]) & (event[j] == 1))
-        | ((time[i] == time[j]) & (event[i] != event[j]))
-    )
-    i = i[eligible]
-    j = j[eligible]
-    if len(i) == 0:
+    if not (
+        np.isfinite(time).all()
+        and np.isfinite(event).all()
+        and np.isfinite(risk).all()
+        and np.isin(event, [0, 1]).all()
+    ):
+        raise ValueError("Invalid time, event, or risk values for concordance.")
+
+    admissible_pairs = _admissible_pair_count(time, event)
+    if admissible_pairs == 0:
         return np.nan, 0
-    expected_i_higher = (
-        ((time[i] < time[j]) & (event[i] == 1))
-        | ((time[i] == time[j]) & (event[i] == 1))
-    )
-    correct = np.where(expected_i_higher, risk[i] > risk[j], risk[j] > risk[i])
-    ties = risk[i] == risk[j]
-    numerator = float(correct.sum() + 0.5 * ties.sum())
-    return numerator, int(len(i))
+    c_index = float(concordance_index(time, -risk, event))
+    return c_index * admissible_pairs, int(admissible_pairs)
 
 
 def within_fold_c_index(frame: pd.DataFrame, risk_column: str = "log_risk") -> float:
@@ -529,61 +555,120 @@ def paired_survival_bootstrap(
     repetitions: int,
     seed: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    model_frames = {
-        model: group.sort_values(["fold", "participant_id"]).reset_index(drop=True)
-        for model, group in predictions.groupby("model")
-    }
-    reference = next(iter(model_frames.values()))[["participant_id", "fold", "followup_years", "event"]]
-    for model, frame in model_frames.items():
-        if not frame[["participant_id", "fold", "followup_years", "event"]].equals(reference):
-            raise ValueError(f"Survival prediction rows differ for model {model}.")
+    """Paired fold-stratified bootstrap with one shared resample per repetition.
+
+    The earlier implementation recomputed explicit O(n^2) participant-pair
+    arrays independently for every model and comparison. This implementation
+    uses lifelines' O(n log n) concordance algorithm and derives every model CI
+    and paired contrast from the same bootstrap matrix.
+    """
+    from lifelines.utils import concordance_index
+
+    if repetitions < 1:
+        raise ValueError("Bootstrap repetitions must be positive.")
+    keys = ["participant_id", "fold", "followup_years", "event"]
+    required = [*keys, "model", "log_risk"]
+    require_columns(predictions, required, "Survival predictions")
+    if predictions.duplicated([*keys, "model"]).any():
+        raise ValueError("Duplicate participant-fold-model survival predictions.")
+    wide = (
+        predictions.pivot(index=keys, columns="model", values="log_risk")
+        .reset_index()
+        .sort_values(["fold", "participant_id"])
+        .reset_index(drop=True)
+    )
+    model_names = sorted(predictions["model"].unique().tolist())
+    if wide[model_names].isna().any().any():
+        raise ValueError("Survival prediction rows differ across models.")
+    model_position = {model: index for index, model in enumerate(model_names)}
+    for label, (reduced_name, full_name) in comparisons.items():
+        missing = {reduced_name, full_name} - set(model_names)
+        if missing:
+            raise ValueError(f"Comparison {label} references missing models: {missing}")
+
+    fold_arrays = []
+    for fold, group in wide.groupby("fold", sort=True):
+        time = group["followup_years"].to_numpy(float)
+        event = group["event"].to_numpy(int)
+        risk = group[model_names].to_numpy(float)
+        if not (
+            np.isfinite(time).all()
+            and np.isfinite(event).all()
+            and np.isfinite(risk).all()
+            and np.isin(event, [0, 1]).all()
+        ):
+            raise ValueError(f"Fold {fold} contains invalid survival predictions.")
+        fold_arrays.append((int(fold), time, event, risk))
+
+    def evaluate(sampled_folds) -> np.ndarray:
+        numerators = np.zeros(len(model_names), dtype=float)
+        total_pairs = 0
+        for _, time, event, risk in sampled_folds:
+            pairs = _admissible_pair_count(time, event)
+            if pairs == 0:
+                continue
+            total_pairs += pairs
+            for model_index in range(len(model_names)):
+                fold_c = float(
+                    concordance_index(time, -risk[:, model_index], event)
+                )
+                numerators[model_index] += fold_c * pairs
+        if total_pairs == 0:
+            return np.full(len(model_names), np.nan)
+        return numerators / total_pairs
+
+    point_values = evaluate(fold_arrays)
     rng = np.random.default_rng(seed)
+    bootstrap_values = np.full((repetitions, len(model_names)), np.nan, dtype=float)
+    progress_interval = max(1, repetitions // 10)
+    for repetition in range(repetitions):
+        sampled_folds = []
+        for fold, time, event, risk in fold_arrays:
+            indices = rng.integers(0, len(time), len(time))
+            sampled_folds.append(
+                (fold, time[indices], event[indices], risk[indices, :])
+            )
+        bootstrap_values[repetition, :] = evaluate(sampled_folds)
+        if (repetition + 1) % progress_interval == 0 or repetition == 0:
+            print(
+                f"Survival bootstrap {repetition + 1:,}/{repetitions:,} complete."
+            )
+
     metrics = []
-    for model, frame in model_frames.items():
-        point = within_fold_c_index(frame)
-        values = []
-        for _ in range(repetitions):
-            sampled_parts = []
-            for fold, group in frame.groupby("fold"):
-                sampled = group.iloc[rng.integers(0, len(group), len(group))].copy()
-                sampled["fold"] = fold
-                sampled_parts.append(sampled)
-            values.append(within_fold_c_index(pd.concat(sampled_parts, ignore_index=True)))
+    participants = int(len(wide))
+    deaths = int(wide["event"].sum())
+    for model in model_names:
+        model_index = model_position[model]
         metrics.append(
             {
                 "model": model,
-                "participants": len(frame),
-                "deaths": int(frame["event"].sum()),
-                "within_fold_c_index": point,
-                "ci_low": float(np.nanquantile(values, 0.025)),
-                "ci_high": float(np.nanquantile(values, 0.975)),
+                "participants": participants,
+                "deaths": deaths,
+                "within_fold_c_index": float(point_values[model_index]),
+                "ci_low": float(
+                    np.nanquantile(bootstrap_values[:, model_index], 0.025)
+                ),
+                "ci_high": float(
+                    np.nanquantile(bootstrap_values[:, model_index], 0.975)
+                ),
             }
         )
     increments = []
     for label, (reduced_name, full_name) in comparisons.items():
-        reduced = model_frames[reduced_name]
-        full = model_frames[full_name]
-        point = within_fold_c_index(full) - within_fold_c_index(reduced)
-        values = []
-        for _ in range(repetitions):
-            full_parts = []
-            reduced_parts = []
-            for fold in sorted(full["fold"].unique()):
-                full_fold = full.loc[full["fold"].eq(fold)]
-                reduced_fold = reduced.loc[reduced["fold"].eq(fold)]
-                indices = rng.integers(0, len(full_fold), len(full_fold))
-                full_parts.append(full_fold.iloc[indices])
-                reduced_parts.append(reduced_fold.iloc[indices])
-            values.append(
-                within_fold_c_index(pd.concat(full_parts, ignore_index=True))
-                - within_fold_c_index(pd.concat(reduced_parts, ignore_index=True))
-            )
+        reduced_index = model_position[reduced_name]
+        full_index = model_position[full_name]
+        values = (
+            bootstrap_values[:, full_index]
+            - bootstrap_values[:, reduced_index]
+        )
         increments.append(
             {
                 "comparison": label,
                 "reduced_model": reduced_name,
                 "full_model": full_name,
-                "delta_c_index": point,
+                "delta_c_index": float(
+                    point_values[full_index] - point_values[reduced_index]
+                ),
                 "ci_low": float(np.nanquantile(values, 0.025)),
                 "ci_high": float(np.nanquantile(values, 0.975)),
             }

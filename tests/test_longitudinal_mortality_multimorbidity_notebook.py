@@ -53,6 +53,9 @@ def test_trajectory_feature_is_cross_fitted_and_incremental():
         "trajectory_mortality_incremental_metrics",
     ]:
         assert token in text
+    assert "np.triu_indices" not in text
+    assert "Survival bootstrap" in text
+    assert "bootstrap_values" in text
 
 
 def test_retinal_horvath_stack_has_nested_leakage_guards():

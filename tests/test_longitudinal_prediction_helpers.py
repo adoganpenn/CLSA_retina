@@ -76,6 +76,8 @@ def load_helpers(names):
 def test_within_fold_concordance_and_paired_bootstrap_smoke():
     helpers = load_helpers(
         {
+            "_admissible_pair_count",
+            "require_columns",
             "comparable_pair_counts",
             "within_fold_c_index",
             "paired_survival_bootstrap",
@@ -105,6 +107,40 @@ def test_within_fold_concordance_and_paired_bootstrap_smoke():
     assert set(metrics["model"]) == {"clinical_base", "base_plus_marker"}
     assert len(increments) == 1
     assert np.isfinite(increments.loc[0, "delta_c_index"])
+
+
+def test_fast_concordance_matches_original_pair_definition():
+    helpers = load_helpers({"_admissible_pair_count", "comparable_pair_counts"})
+    rng = np.random.default_rng(121)
+    frame = pd.DataFrame(
+        {
+            "followup_years": rng.integers(1, 15, 140).astype(float),
+            "event": rng.integers(0, 2, 140),
+            "log_risk": rng.normal(size=140),
+        }
+    )
+    time = frame["followup_years"].to_numpy(float)
+    event = frame["event"].to_numpy(int)
+    risk = frame["log_risk"].to_numpy(float)
+    i, j = np.triu_indices(len(frame), 1)
+    eligible = (
+        ((time[i] < time[j]) & (event[i] == 1))
+        | ((time[j] < time[i]) & (event[j] == 1))
+        | ((time[i] == time[j]) & (event[i] != event[j]))
+    )
+    i = i[eligible]
+    j = j[eligible]
+    expected_i_higher = (
+        ((time[i] < time[j]) & (event[i] == 1))
+        | ((time[i] == time[j]) & (event[i] == 1))
+    )
+    correct = np.where(expected_i_higher, risk[i] > risk[j], risk[j] > risk[i])
+    tied = risk[i] == risk[j]
+    expected_numerator = float(correct.sum() + 0.5 * tied.sum())
+
+    numerator, pairs = helpers["comparable_pair_counts"](frame)
+    assert pairs == len(i)
+    assert numerator == pytest.approx(expected_numerator)
 
 
 def test_disease_accumulation_oof_and_metrics_smoke():
