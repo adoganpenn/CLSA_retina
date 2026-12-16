@@ -32,6 +32,17 @@ def test_confirmed_mortality_release_and_f1_landmark_contract():
         assert token in text
 
 
+def test_visit_timestamps_cross_arrow_as_strings():
+    text = NOTEBOOK.read_text()
+    expression = (
+        '"cast(fundus_visit_timestamp_proxy as string) "\n'
+        '        "as fundus_visit_timestamp_proxy"'
+    )
+    assert text.count(expression) == 2
+    assert text.count(".selectExpr(") >= 2
+    assert text.count('.rename(columns={"fundus_visit_timestamp_proxy": "index_date"})') == 2
+
+
 def test_trajectory_feature_is_cross_fitted_and_incremental():
     text = NOTEBOOK.read_text()
     for token in [

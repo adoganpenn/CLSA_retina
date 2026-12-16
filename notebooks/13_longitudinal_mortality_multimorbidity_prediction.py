@@ -718,7 +718,13 @@ require_columns(
 )
 f1_dates = (
     sap_spark.filter("upper(visit) in ('F1', 'FUP1')")
-    .select("participant_id", "fundus_visit_timestamp_proxy")
+    # Transfer dates as strings so Arrow never attempts an unsafe
+    # microsecond-to-nanosecond cast for an out-of-range source timestamp.
+    .selectExpr(
+        "cast(participant_id as string) as participant_id",
+        "cast(fundus_visit_timestamp_proxy as string) "
+        "as fundus_visit_timestamp_proxy",
+    )
     .dropDuplicates(["participant_id"])
     .toPandas()
     .rename(columns={"fundus_visit_timestamp_proxy": "index_date"})
@@ -946,7 +952,12 @@ baseline_covariates["sex_female"] = pd.to_numeric(
 
 sap_bl_dates = (
     sap_spark.filter("upper(visit) = 'BL'")
-    .select("participant_id", "fundus_visit_timestamp_proxy")
+    # Apply the same Arrow-safe transfer used for the F1 landmark dates.
+    .selectExpr(
+        "cast(participant_id as string) as participant_id",
+        "cast(fundus_visit_timestamp_proxy as string) "
+        "as fundus_visit_timestamp_proxy",
+    )
     .dropDuplicates(["participant_id"])
     .toPandas()
     .rename(columns={"fundus_visit_timestamp_proxy": "index_date"})
