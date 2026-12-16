@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # Nested retinal + Horvath disease-prediction analysis
 # MAGIC
@@ -28,7 +32,7 @@
 # COMMAND ----------
 
 from __future__ import annotations
-
+%pip install statsmodels
 import io
 import json
 import os
@@ -696,12 +700,3 @@ display(metrics.sort_values(["stage", "outcome", "model"])) if "display" in glob
 display(increments.sort_values(["stage", "outcome", "comparison", "metric"])) if "display" in globals() else print(increments.head(20).to_string(index=False))
 display(likelihood_tests.sort_values(["stage", "q_stage", "p_value"])) if "display" in globals() else print(likelihood_tests.head(20).to_string(index=False))
 
-# MAGIC %md
-# MAGIC ## Interpretation rules
-# MAGIC
-# MAGIC - The primary predictive questions are **retinal beyond DNAm** and **DNAm beyond retinal**.
-# MAGIC - Positive improvement values always mean better held-out performance.
-# MAGIC - A confidence interval spanning zero is inconclusive; it is not evidence of equivalence.
-# MAGIC - Likelihood-ratio q values answer an in-sample nested-model question and must not be described as held-out improvement.
-# MAGIC - Do not switch the primary DNAm clock after viewing these results. A Hannum rerun is a sensitivity analysis.
-# MAGIC - Do not claim clinical utility without external validation and decision-analytic evaluation.

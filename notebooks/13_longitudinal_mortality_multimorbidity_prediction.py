@@ -1,5 +1,10 @@
 # Databricks notebook source
-# ruff: noqa: F821 - spark, dbutils, and display are Databricks notebook globals
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
+# MAGIC %md
+# MAGIC # ruff: noqa: F821 - spark, dbutils, and display are Databricks notebook globals
 # MAGIC %md
 # MAGIC # 13 - Longitudinal retinal aging, multimodal mortality, and disease accumulation
 # MAGIC
@@ -24,6 +29,7 @@
 # MAGIC causal or clinical-deployment models.
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Environment
 # MAGIC
@@ -35,40 +41,45 @@
 # MAGIC ```
 
 # COMMAND ----------
-from __future__ import annotations
 
-import json
-import math
-from pathlib import Path, PurePosixPath
-import platform
-import warnings
-import zipfile
-
-from lifelines import CoxPHFitter, KaplanMeierFitter
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-from sklearn.compose import ColumnTransformer
-from sklearn.decomposition import PCA
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, PoissonRegressor, Ridge
-from sklearn.metrics import (
-    average_precision_score,
-    brier_score_loss,
-    log_loss,
-    mean_absolute_error,
-    mean_poisson_deviance,
-    mean_squared_error,
-    r2_score,
-    roc_auc_score,
-)
-from sklearn.model_selection import KFold, StratifiedKFold
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-
+# MAGIC %pip install -r /Workspace/Users/ad0038@pennmedicine.upenn.edu/CLSA/CLSA_retina/requirements-longitudinal-prediction.txt
+# MAGIC dbutils.library.restartPython()
+# MAGIC from __future__ import annotations
+# MAGIC
+# MAGIC import json
+# MAGIC import math
+# MAGIC from pathlib import Path, PurePosixPath
+# MAGIC import platform
+# MAGIC import warnings
+# MAGIC import zipfile
+# MAGIC
+# MAGIC from lifelines import CoxPHFitter, KaplanMeierFitter
+# MAGIC import matplotlib.pyplot as plt
+# MAGIC import numpy as np
+# MAGIC import pandas as pd
+# MAGIC from sklearn.compose import ColumnTransformer
+# MAGIC from sklearn.decomposition import PCA
+# MAGIC from sklearn.impute import SimpleImputer
+# MAGIC from sklearn.linear_model import LogisticRegression, PoissonRegressor, Ridge
+# MAGIC from sklearn.metrics import (
+# MAGIC     average_precision_score,
+# MAGIC     brier_score_loss,
+# MAGIC     log_loss,
+# MAGIC     mean_absolute_error,
+# MAGIC     mean_poisson_deviance,
+# MAGIC     mean_squared_error,
+# MAGIC     r2_score,
+# MAGIC     roc_auc_score,
+# MAGIC )
+# MAGIC from sklearn.model_selection import KFold, StratifiedKFold
+# MAGIC from sklearn.pipeline import make_pipeline
+# MAGIC from sklearn.preprocessing import OneHotEncoder, StandardScaler
+# MAGIC
 
 # COMMAND ----------
+
 # Reproducible configuration. Defaults match the established CLSA volume layout.
+from pathlib import Path, PurePosixPath
 
 repo_root = Path("/Workspace/Users/ad0038@pennmedicine.upenn.edu/CLSA/CLSA_retina")
 dataset_root = Path("/Volumes/ophthalmology_analytics/dev_optic/clsa_dataset")
@@ -160,10 +171,14 @@ DISEASES = (
 
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Shared validation and I/O helpers
 
 # COMMAND ----------
+
+import pandas as pd
+import numpy as np
 def require_columns(frame, columns: list[str] | tuple[str, ...], label: str) -> None:
     missing = sorted(set(columns) - set(frame.columns))
     if missing:
@@ -608,7 +623,9 @@ def calibration_table(predictions: pd.DataFrame, bins: int = 5) -> pd.DataFrame:
 
 
 # COMMAND ----------
+
 # Load and validate mortality release once.
+import zipfile
 mortality_status, mortality_qc, censor_date_column = load_mortality_status()
 write_aggregate(mortality_qc, "mortality_release_qc")
 print("Confirmed all-cause mortality release:", mortality_archive_path)
@@ -616,6 +633,7 @@ print("Censor-date field:", censor_date_column)
 
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Analysis 1 - Unexpected retinal-aging trajectory and post-F1 mortality
 # MAGIC
@@ -626,6 +644,7 @@ print("Censor-date field:", censor_date_column)
 # MAGIC sex, and image counts. The held-out residual is the unexpected trajectory.
 
 # COMMAND ----------
+
 for path, label in (
     (longitudinal_path, "longitudinal retinal predictions"),
     (participant_visit_path, "participant-visit covariates"),
@@ -865,6 +884,7 @@ write_aggregate(trajectory_calibration, "trajectory_mortality_calibration")
 
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Analysis 2 - Full-cohort retinal risk score and incremental Horvath value
 # MAGIC
@@ -879,6 +899,7 @@ write_aggregate(trajectory_calibration, "trajectory_mortality_calibration")
 # MAGIC weights are learned using the evaluated participants' mortality outcomes.
 
 # COMMAND ----------
+
 for path, label in (
     (participant_embedding_path, "participant-visit embeddings"),
     (three_clock_path, "three-clock phenotypes"),
@@ -1132,6 +1153,7 @@ write_aggregate(stack_calibration, "retinal_horvath_mortality_calibration")
 
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Analysis 3 - Incident multimorbidity and disease accumulation
 # MAGIC
@@ -1143,6 +1165,7 @@ write_aggregate(stack_calibration, "retinal_horvath_mortality_calibration")
 # MAGIC analysis.
 
 # COMMAND ----------
+
 sap_available = set(sap_spark.columns)
 missing_diseases = sorted(set(DISEASES) - sap_available)
 if missing_diseases:
@@ -1560,10 +1583,12 @@ write_aggregate(multimorbidity_increments, "disease_accumulation_incremental_met
 
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Compact figures and run manifest
 
 # COMMAND ----------
+
 def plot_incremental_summary() -> None:
     figure, axes = plt.subplots(1, 3, figsize=(15, 4.8), layout="constrained")
     panels = [
@@ -1669,6 +1694,7 @@ manifest = {
     json.dumps(manifest, indent=2), encoding="utf-8"
 )
 print(json.dumps(manifest, indent=2))
+
 
 
 
