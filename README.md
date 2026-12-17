@@ -52,6 +52,11 @@ Start with:
   to evaluate baseline RETFound vectors, retinal-age gap, and each released
   epigenetic-age measure in separate all-cause mortality analyses using nested
   participant-level validation, calibration, and reverse-causation checks.
+- [`notebooks/14_clock_extremes_disease_mortality.py`](notebooks/14_clock_extremes_disease_mortality.py)
+  to compare the upper and lower 5% of retinal, Horvath, Hannum, and an
+  equal-weight combined acceleration score for baseline disease burden,
+  fixed-visit disease accumulation, and all-cause mortality. See the
+  [analysis guide](docs/clock_extremes_disease_mortality.md).
 - [`notebooks/correlation.py`](notebooks/correlation.py) to stratify retinal age
   across the SAP measures and evaluate participant-grouped comorbidity models
   from the 1,024-dimensional RETFound vectors.

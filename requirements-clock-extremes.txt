@@ -1,0 +1,7 @@
+lifelines==0.30.0
+statsmodels>=0.14,<0.15
+pandas>=2.2,<2.4
+numpy>=1.26,<3
+scipy>=1.13,<2
+matplotlib>=3.8,<4
+pyarrow>=14
